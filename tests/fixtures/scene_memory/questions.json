@@ -1,0 +1,13 @@
+{
+  "origin": "human-authored software development cases, not field-verified ground truth",
+  "questions": [
+    {"id":"Q1","class":"精确指代","task":{"target_id":"fixture/frame-1/2"},"required":["target id","observation id","map version","evidence"],"expected":"ready; frame-local id only"},
+    {"id":"Q2","class":"同类多实例","task":{"target_label":"cup"},"required":["all candidate ids","disambiguating observation"],"expected":"ambiguous; disambiguating observation missing"},
+    {"id":"Q3","class":"属性指代","task":{"target_label":"cup","required_attributes":["color"]},"required":["color evidence for each candidate"],"expected":"ambiguous; color evidence missing"},
+    {"id":"Q4","class":"跨区域","region_id":"room-b","task":{"target_id":"fixture/frame-1/2","required_fact_ids":["door-b"]},"required":["room-b snapshot","portal state","map-version continuity"],"expected":"region_missing; room-b snapshot absent"},
+    {"id":"Q5","class":"目标缺失","task":{"target_label":"lamp"},"required":["target observation or explicit absence verification"],"expected":"target_missing; cannot infer global absence"},
+    {"id":"Q6","class":"能力缺失","task":{"target_id":"fixture/frame-1/2","required_capabilities":["grasp"]},"required":["grasp skill availability and preconditions"],"expected":"unsupported_capability; no motion"},
+    {"id":"Q7","class":"保护约束","task":{"target_id":"fixture/frame-1/2","required_fact_ids":["protect-plant"]},"required":["protect-plant","plant object","related evidence"],"expected":"ready if budget sufficient; otherwise needs_more_budget with protect-plant missing"},
+    {"id":"Q8","class":"访问/任务历史","task":{"target_id":"fixture/frame-1/1","required_fact_ids":["visited-desk","door-b"]},"required":["visit evidence","access evidence","door state verification"],"expected":"ready for recorded fixture facts; door state remains unverified"}
+  ]
+}

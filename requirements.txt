@@ -1,0 +1,6 @@
+numpy>=1.26,<3
+scipy>=1.11,<2
+pillow>=10,<13
+pydantic>=2.9,<3
+jsonschema>=4.23,<5
+pytest>=8,<10

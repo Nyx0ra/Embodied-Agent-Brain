@@ -1,0 +1,26 @@
+[
+  {
+    "id": "brain.long_horizon_orchestration",
+    "version": "1.0",
+    "description": "长程具身任务语义绑定、分步编排、跨组交接核查与依结果接续规范（纯推理知识 Skill，不直接执行硬件）。",
+    "path": "orchestration/long_horizon/skill.md"
+  },
+  {
+    "id": "state.brain.review_handoff",
+    "version": "1.4",
+    "description": "只读审阅宿主登记的固定起点跨末端适配或导航交接快照；宿主全量扫描同任务日志并按显式快照代次校验当前放行时效，绝不接受调用方自报容差或筛选证据。",
+    "path": "state/review_handoff/skill.md"
+  },
+  {
+    "id": "state.brain.select_attempt_images",
+    "version": "1.2",
+    "description": "仅按 call_id 从绑定宿主完整不可变日志、已登记技能图像契约与会话别名表中锚定动作前图与最新可比终态图，禁止调用方指定或交换前后图角色。",
+    "path": "state/select_attempt_images/skill.md"
+  },
+  {
+    "id": "verification.brain.summarize_attempt",
+    "version": "1.4",
+    "description": "仅按任务类型与执行调用 ID 由宿主确定性解析唯一绑定配置并全量扫描不可变观测日志，汇总放碗或桌到地搬箱整包物理结果（禁止选配置、自报或漏传反证）。",
+    "path": "verification/summarize_attempt/skill.md"
+  }
+]

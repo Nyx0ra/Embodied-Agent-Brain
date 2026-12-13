@@ -1,0 +1,13 @@
+{
+  "schema_version": "stage1.v1", "dataset_id": "manual-development-only", "session_id": "fixture",
+  "map_version": "fixture-v1", "region_id": "room-a", "observation_id": "frame-1",
+  "observed_at_ns": 0, "coordinate_frame": "camera_optical", "length_unit": "m",
+  "source_kind": "manual_fixture", "identity_scope": "frame_local", "status": "ok",
+  "calibration_id": null, "pose_source": null,
+  "objects": [
+    {"object_id":"fixture/frame-1/1","label":"desk","bbox_center":[0,0,2],"bbox_extent":[1,0.5,0],"evidence_refs":["manual:desk-1"]},
+    {"object_id":"fixture/frame-1/2","label":"cup","bbox_center":[0.1,0,2],"bbox_extent":[0.1,0.1,0.1],"evidence_refs":["manual:cup-2"]},
+    {"object_id":"fixture/frame-1/3","label":"cup","bbox_center":[0.3,0,2],"bbox_extent":[0.1,0.1,0.1],"evidence_refs":["manual:cup-3"]},
+    {"object_id":"fixture/frame-1/4","label":"plant","bbox_center":[0.6,0,2],"bbox_extent":[0.2,0.2,0.3],"evidence_refs":["manual:plant-4"]}
+  ]
+}

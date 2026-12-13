@@ -1,0 +1,12 @@
+{
+  "fixture_origin": "human-authored synthetic software fixture; no site verification or ground truth",
+  "relations": [
+    {"subject_id":"fixture/frame-1/2","predicate":"near","object_id":"fixture/frame-1/1","evidence_refs":["manual:relation-1"]},
+    {"subject_id":"fixture/frame-1/1","predicate":"near","object_id":"fixture/frame-1/4","evidence_refs":["manual:relation-2"]}
+  ],
+  "facts": [
+    {"fact_id":"protect-plant","subject_id":"fixture/frame-1/4","predicate":"protect","value":"avoid contact","evidence_refs":["manual:task-rule-1"],"kind":"protection"},
+    {"fact_id":"door-b","subject_id":"fixture/frame-1/1","predicate":"access","value":"room-b via door-1; unverified","evidence_refs":["manual:topology-1"],"kind":"access"},
+    {"fact_id":"visited-desk","subject_id":"fixture/frame-1/1","predicate":"visited","value":"development-example","evidence_refs":["manual:history-1"],"kind":"history"}
+  ]
+}
