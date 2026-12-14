@@ -625,6 +625,12 @@ class TaskAwareAgent(Agent):
     def load_session(self, session_id):
         already_loaded = session_id in self.sessions
         session = super().load_session(session_id)
+        # A restored read-only task may have newer evidence than its session
+        # snapshot. Force a fresh journal check before exposing any candidate.
+        if not already_loaded and tuple(session.allowed_tools or ()) == ("state.brain.task_facts",):
+            session.last_result = {}
+            session.last_result_record_id = None
+            self.memory.save_session(session.to_dict())
         if not already_loaded and (session.status == 'stopping'
                                    or any(call.recovered for call in self.router.active(session_id))):
             session.status = 'paused'

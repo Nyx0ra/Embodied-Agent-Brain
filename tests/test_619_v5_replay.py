@@ -15,9 +15,8 @@ def test_v5_search_feedback_and_native_host_recovery(tmp_path):
     root = Path(__file__).resolve().parents[1]
     out = tmp_path / "replay"
     env = dict(os.environ, PYTHONUTF8="1",
-               PYTHONPATH=os.pathsep.join(("third_party",
-                                           os.environ.get("PYTHONPATH", ""),
-                                           checkout)))
+               PYTHONPATH=os.pathsep.join((checkout, "third_party",
+                                           os.environ.get("PYTHONPATH", ""))))
     subprocess.run([sys.executable, "-B", "-m", "scripts.replay_619_v5", "--checkout", checkout, "--out", out],
                    cwd=root, env=env, check=True, timeout=60)
     record = json.loads((out / "replay.json").read_bytes())
