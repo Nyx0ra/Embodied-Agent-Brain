@@ -48,3 +48,21 @@ $env:PYTHONPATH = (Resolve-Path ../brain-v6).Path + [IO.Path]::PathSeparator + $
 `python -B -m scripts.check_619_perception_coverage --help` 列出所需的本地 RGB-D 归档、检测缓存、校验摘要和 V6 配对回放报告。工具从两种视图的缓存张量复核候选框，按观察及效果核验请求列出字段。只返回逐帧线索、缺失条件和深度统计。历史图像无法绑定本轮动作，输出的 `facts` 为空，不可用作离线宿主回件。
 
 本库不分发历史场景、原始回件和真实模型输出。依赖指定历史数据包或报告的回放与测试仅适用于已持有相应资料的开发者。可选的本地输入位置为 data/rehearsal.zip 和 data/paired/report.json。没有这些数据仍可运行独立合成测试。
+
+## 从搬箱后的快照继续
+
+V6 宿主依赖见上文。持有同一合成运行计划、搬箱核验后原生快照及动作前白杯配置时，可用新的离线分支生成回桌观察请求。
+
+```powershell
+& $py -B -S -m scripts.exchange_619_v6 start --plan plan.json --after-box restore-after-box.json --placement-policy policy.json --out outputs/after-box
+```
+
+命令接收搬箱核验完成、发出首次回桌请求之前的原生快照。观察后重建的原生快照仅作对照。出现补看时按新请求的类型和标识提供新帧，即便调用号相同也不能复用原动作回执。运行方可查看 observation_needs.json 中的字段来源、未知项和初始配置需求。中断后仍只查询原调用。
+
+- [双杯身份](scene_memory/v6_cup_binding.py)按桌面版本、实例登记和同帧杯内状态组装字段。由运行方保留最后一次已接纳的绑定。
+- [桌面几何](scene_memory/v6_desk_geometry.py)需要独立确认的实例轴线、深度和标定。[回桌证据](scene_memory/v6_desk_return.py)需要控制接收、回桌及停稳各自的来源和同钟时间。
+- [恢复对照](scripts/review_619_v6_restore.py)仅适用于已持有指定合成归档和恢复包的开发者。可选测试路径为 data/rehearsal.zip 和 data/restore.zip。没有归档时可直接运行以下合成测试。
+
+```powershell
+& $py -B scripts/run_fast_tests.py tests/test_v6_cup_binding.py tests/test_v6_desk_geometry.py tests/test_619_v6_restore.py -rs
+```

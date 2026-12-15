@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from scene_memory.v6_exchange import PROTOCOL, V6Exchange, loads
 from scene_memory.v6_joint import EvidenceTaskRun
+from scene_memory.v6_observation import observation_needs
 from scripts.check_619_demo_routes import block_network
 from scripts.check_619_v6 import ARCHIVE_SHA, _load
 from scripts.fixture_619_joint import placement_policy, reply_for, water_rows
@@ -37,6 +38,9 @@ def step(session, out):
     out.mkdir(parents=True)
     _write(out / "checkpoint.json", checkpoint)
     _write(out / "request.json", packet)
+    needs = observation_needs(session)
+    if needs is not None:
+        _write(out / "observation_needs.json", needs)
     print(session.run_id, checkpoint["sha256"], packet["request"]["kind"])
 
 
@@ -137,6 +141,7 @@ def main():
     sample.add_argument("--archive", type=Path, required=True)
     start = sub.add_parser("start")
     start.add_argument("--placement-policy", type=Path)
+    start.add_argument("--after-box", type=Path, help="Task 05 native snapshot after box verification, before the desk request.")
     resume = sub.add_parser("resume")
     resume.add_argument("--checkpoint", type=Path, required=True)
     resume.add_argument("--run-id", required=True)
@@ -155,7 +160,13 @@ def main():
     plan = _read(args.plan)
     if args.command == "start":
         policy = _read(args.placement_policy) if args.placement_policy else None
-        session = V6Exchange(EvidenceTaskRun(plan, plan["task_id"], placement_policy=policy))
+        if args.after_box:
+            run = EvidenceTaskRun.from_native(plan, _read(args.after_box), placement_policy=policy)
+            if run.task != "05":
+                parser.error("--after-box requires the verified task 05 boundary")
+        else:
+            run = EvidenceTaskRun(plan, plan["task_id"], placement_policy=policy)
+        session = V6Exchange(run)
     else:
         session = V6Exchange.resume(plan, _read(args.checkpoint), run_id=args.run_id,
                                     latest_sha256=args.latest_sha256)

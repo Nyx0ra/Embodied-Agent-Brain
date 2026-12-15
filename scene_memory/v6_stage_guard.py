@@ -86,17 +86,25 @@ def _cup_pair(facts, protected, frame, target=None):
     return True, blue, "cup_pair_confirmed"
 
 
-def _ready_after_box(state, facts):
+def box_conflict(state, facts):
+    """Contradictory return evidence is actionable even without a calibrated desk."""
     call = state.get("after_call")
     if _named(call) and _named(facts.get("box_call_id")) and facts["box_call_id"] != call:
-        return False, "wrong_box_call"
-    readiness = ("receiver_accepted", "returned_to_desk", "settled_at_desk")
-    if any(facts.get(key) is False for key in readiness):
-        return False, "desk_return_conflict"
+        return "wrong_box_call"
+    if any(facts.get(key) is False for key in _RETURN):
+        return "desk_return_conflict"
+    return None
+
+
+_RETURN = ("receiver_accepted", "returned_to_desk", "settled_at_desk")
+
+
+def _ready_after_box(state, facts):
+    call = state.get("after_call")
     if (not _named(call) or facts.get("box_call_id") != call
             or "box" not in state.get("done", ()) or call not in state.get("actions_verified", ())
             or not any(_request(event, "box", "move_box", call) for event in state.get("log", []))
-            or not all(facts.get(key) is True for key in readiness)):
+            or not all(facts.get(key) is True for key in _RETURN)):
         return None, "missing_box_return_evidence"
     return True, "box_return_confirmed"
 
@@ -145,6 +153,8 @@ def check(goal, kind, state, facts) -> tuple[bool | None, str]:
         return False, "protected_cup_conflict"
     if before_stage and any(facts.get(key) is False for key in ("blue_bound", "white_bound")):
         return False, "cup_identity_conflict"
+    if before_stage and (conflict := box_conflict(state, facts)):
+        return False, conflict
 
     white_start = policy.get("white_start") if isinstance(policy, dict) else None
     if protected and isinstance(white_start, dict) and any(

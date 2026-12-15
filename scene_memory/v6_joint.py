@@ -97,6 +97,12 @@ class EvidenceTaskRun(TaskRun):
     def next(self):
         s = self.state
         if not (s["terminal"] or s["pending"] or s["effect"]):
+            # A partial desk reply can already disprove a safe return. Do not
+            # let a missing native field turn this into another camera retry.
+            if (self.task == "05" and s["active"] == "stage" and s["observations"]
+                    and (v6_stage_guard.box_conflict(s, s["observations"])
+                         or s["observations"].get("cable_in_zone") is True)):
+                return self._check_current(v6_stage_guard)
             if self.task == "02" and s["observations"]:
                 # The native loop completes already-matched layouts and empty
                 # tables without ever queuing a skill. Gate these paths too.
