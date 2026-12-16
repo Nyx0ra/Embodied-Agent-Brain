@@ -37,6 +37,17 @@ def _names(items):
     return isinstance(items, list) and all(_id(k) for k in items) and len(items) == len(set(items))
 
 
+def _water_pause(facts, chair_count):
+    """Count only chair moves from this run. Existing seats are observations."""
+    return (type(chair_count) is int and 0 <= chair_count <= 3
+            and (_matches(facts, seated=3, last_blocks_water=False)
+                 or (chair_count <= 2 and _matches(facts, seated=2, last_blocks_water=True)))
+            and _matches(facts, aisle_clear=True, center_clear=True, faces_screen=True, water_available=True)
+            and type(facts.get("free_chair")) is bool
+            and type(facts.get("waters")) is int and 0 <= facts["waters"] < 3
+            and not (isinstance(facts.get("water_region"), str) and facts["water_region"].strip()))
+
+
 class _Trace:
     """Validate one ordered journal. Host assertions are never observations."""
 
@@ -201,10 +212,12 @@ class _Trace:
         elif event == "water_clarified":
             _require(self.task == "01" and goal == "seats" and self.terminal == "paused"
                      and self.decision.get("reason") == MISSING_WATER_REGION
-                     and self.version == len(self.verified) == 3 and not self.done
+                     and self.version == len(self.verified) and not self.done
+                     and self.request["kind"] == "observe"
+                     and _water_pause(self.events[-1].get("observed"), self.version)
                      and all(self.calls[call].get("skill") == "place_seat" for call in self.verified)
                      and self.clarification is None and self.pending is None and self.current_frame
-                     and self.after and _id(row.get("region"))
+                     and _id(row.get("region"))
                      and _matches(row, frame_id=self.current_frame, after_call=self.after),
                      "unmatched clarification")
             self.clarification = {k: row[k] for k in ("region", "frame_id", "after_call")}

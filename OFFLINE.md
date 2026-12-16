@@ -1,5 +1,34 @@
 # 619 五条任务的离线回放
 
+## 03、05 选箱与搬箱前补看
+
+**宿主先读 `PreplanSession.view().status`。** 底层 `query_context` 的 `ambiguous` 只表示仍有多个候选，直接据此询问用户会漏掉补看分支。只按口令给出的约束筛选。下表假设蓝箱已证实为空，两个箱子的颜色均已确认。
+
+| 口令 | 黄箱状态 | 宿主应做什么 |
+| --- | --- | --- |
+| 蓝色空箱 | 箱内未知 | `ready`，读取蓝箱的规划请求 |
+| 空箱 | 可见积木 | `ready`，读取蓝箱的规划请求 |
+| 空箱 | 箱内未知或证据矛盾 | `needs_evidence`，只补看黄箱的 `has_items` |
+| 空箱 | 也为空 | `clarification_required`，询问用户选哪只 |
+
+场景查询使用 `{"target_label":"box","attributes":{"has_items":"false"}}`。属性与 Fact 的值都是字符串。只有观察到内容物才写 `"true"`，能看清且确实为空才写 `"false"`，看不到时省略。每个事实绑定实例和证据来源。不要根据目标颜色、用户指认或地图缺项推断箱内状态。
+
+读取 [补看请求](scene_memory/preplan_clarification.py) 的示例见 [选箱测试](tests/test_box_selection.py)。宿主可用 `dataclasses.asdict(state.observation_request)` 取出任务、访问、场景版本、来源摘要和 `targets`。每个目标只列实例 ID 和缺失字段。若状态为 `needs_evidence` 且请求为空，检查 `current_query_json` 的原因，例如没有符合条件的目标，不要盲目重试。
+
+命令行同样会在需要补看时停止，有具体目标时写出 `observation_request.json`。宿主负责取得新观察、核对来源和实例、更新完整场景后重新查询。新场景不能复用旧澄清回复。本组件不会自动调用相机、模型或机器人。
+
+```powershell
+python -B -m scene_memory.clarify_cli snapshot.json --request request.json --extensions facts.json --out-dir outputs/box-check
+```
+
+**规划选中后仍需检查搬箱条件。** 在下文的 V6 `EvidenceTaskRun` 中，03、05 的搬箱前观察要在同一帧确认同一目标的 `contents_visible` 和 `box_empty`，两者都使用布尔值。不能用规划阶段的 `has_items` 直接填充。已知非空就暂停，视角受阻或证据缺失按现有重试上限补看，耗尽后暂停。旧版 05 回件缺可见性时也要补看。保留目标绑定、地垫、控制交接及各链独立检查，已完成的搬箱步骤不会因补看而重发。
+
+配置好下文的 V6 依赖后可做定向回归。
+
+```powershell
+& $py -B scripts/run_fast_tests.py tests/test_box_selection.py tests/test_preplan_clarification.py tests/test_v6_joint.py tests/test_v6_desk.py -rs
+```
+
 ## 无需模型的最小测试
 
 在本仓根目录执行。工具使用合成观察、固定回执和预先指定的动作，覆盖座位与饮水、换桌与收杯、清桌、借杯与倾倒、搬箱与摆杯。输出是离线建议或核验结果，不能直接发送给机器人。

@@ -109,14 +109,25 @@ def run_dialogue(snapshot_path,request_path,out_dir,*,command_stream,output,auto
             print('本地计划前澄清：不调用模型、不执行任务。输入模式='+mode,file=output)
             print('原指令='+_json(config['instruction'])+'；约束='+_json(config['constraints']),file=output)
             _show(catalog,output)
-            print('命令：select 完整对象ID | uncertain | deny | list | quit；也可 reply 完整U250-JSON。',file=output)
+            if initial.status == 'clarification_required':
+                print('命令：select 完整对象ID | uncertain | deny | list | quit；也可 reply 完整U250-JSON。',file=output)
             if not export_if_ready():reason='source_changed';code=3
             else:
                 while True:
                     state=session.view()
                     print(f'task={state.task_id} visit={state.visit_id} round={state.round} map={state.map_version} source={state.source_digest} status={state.status}',file=output)
-                    print('澄清问题='+_json(state.question),file=output)
                     query=json.loads(state.current_query_json)
+                    if state.status == 'needs_evidence':
+                        reason='needs_evidence'
+                        if state.observation_request:
+                            _write(out/'observation_request.json',asdict(state.observation_request))
+                            log('observation_requested',path='observation_request.json')
+                            print('请补观察指定对象的未知或冲突属性，详见 observation_request.json。',file=output)
+                        else:
+                            print('当前查询无法交给规划器，需检查证据或配置。',query['status'],file=output)
+                        break
+                    if state.status == 'clarification_required':
+                        print('澄清问题='+_json(state.question),file=output)
                     print('当前查询状态='+_json({k:query[k] for k in ('status','selected_object_id','candidate_ids','missing_fact_ids','missing_capabilities','unknown_fields','needs_followup')}),file=output);output.flush()
                     line=command_stream.readline()
                     if line=='':reason='eof';break

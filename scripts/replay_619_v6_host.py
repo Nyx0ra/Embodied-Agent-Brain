@@ -118,7 +118,7 @@ def _continue_water(run):
 
 def _counterfactuals(task, plan, scenario):
     # These are supplemental inputs, never facts attributed to the original archive.
-    calls = (7, 9) if task == "05" else (1, 3, 5, 6, 8)
+    calls = (4, 7, 9) if task == "05" else (1, 3, 5, 6, 8)
     full = {i: supplement(task, i, plan["task_id"], white=scenario == "missing_white") for i in calls}
     if scenario == "not_empty":
         # This is an explicit synthetic measurement at the small table.

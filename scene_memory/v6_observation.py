@@ -33,6 +33,13 @@ _SOURCES = {
 _SOURCE = {field: key for key, names in _SOURCES.items() for field in names.split()}
 
 
+def source_groups(fields):
+    groups = {}
+    for field in fields:
+        groups.setdefault(_SOURCE.get(field, "observation"), []).append(field)
+    return groups
+
+
 def observation_needs(port):
     """Describe the pending observation only, including on recovery from a checkpoint."""
     state = port.run.state
@@ -41,9 +48,7 @@ def observation_needs(port):
         return None
     request = provider_request(pending)
     task, goal = port.run.task, request["subgoal_id"]
-    groups = {}
-    for field in request["fields"]:
-        groups.setdefault(_SOURCE.get(field, "observation"), []).append(field)
+    groups = source_groups(request["fields"])
     # Use only a linked preceding attempt. Never copy facts from it to a retry.
     reason, gaps = None, []
     if request["attempt"] > 1:

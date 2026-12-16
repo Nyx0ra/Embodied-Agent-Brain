@@ -39,7 +39,8 @@ def _prefix(archive, task, *, before=None):
         cutoff = f"{plan['task_id']}.{before:03}"
         rows = rows[:next(i for i, r in enumerate(rows) if r.get("request", {}).get("call_id") == cutoff)]
     additions = {"02": tables(plan["task_id"]), "03": cleanup(),
-                 "04": {i: supplement("04", i, plan["task_id"]) for i in (1, 3)}}.get(task)
+                 "04": {i: supplement("04", i, plan["task_id"]) for i in (1, 3)},
+                 "05": {4: supplement("05", 4, plan["task_id"])}}.get(task)
     run, end = replay(task, plan, {"state": {"log": rows}}, guarded=True, additions=additions)
     if before is not None:
         assert end["call_id"] == cutoff

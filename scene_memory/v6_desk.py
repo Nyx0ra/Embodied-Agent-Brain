@@ -73,6 +73,7 @@ def review(events: list[dict]) -> list[dict]:
     session, frame_seq, frame_ids = None, 0, set()
     white_reference, current_version, last_gate = None, None, None
     pending = None
+    box_visibility = None
 
     for event in events:
         if not isinstance(event, dict):
@@ -108,9 +109,15 @@ def review(events: list[dict]) -> list[dict]:
                      and (goal == "shelf" or effects.get(prior) == "supported")
                      and (goal != "stage" or prior in invalidated))
             compliant = _matches_action(request, goal) and ready and goal not in actions
-            record(f"{goal}_proposal", "supported" if compliant else "conflict", call,
-                   "该预览与目标、参数及提出时已有的合成前置观察一致。" if compliant
-                   else "该预览的目标、参数、操作权限或提出时的合成前置证据不符合任务规则。")
+            # Legacy hosts did not request visibility. Keep their actual calls
+            # linked to later effects without certifying the initial decision.
+            if goal == "box" and compliant and box_visibility is not True:
+                record("box_proposal", "conflict" if box_visibility is False else "unknown", call,
+                       "箱内不可见时仍提出搬箱。" if box_visibility is False else "搬箱前缺少同帧箱内可见性证据。")
+            else:
+                record(f"{goal}_proposal", "supported" if compliant else "conflict", call,
+                       "该预览与目标、参数及提出时已有的合成前置观察一致。" if compliant
+                       else "该预览的目标、参数、操作权限或提出时的合成前置证据不符合任务规则。")
             if compliant:
                 actions[goal] = call
             last_gate = None
@@ -198,6 +205,8 @@ def review(events: list[dict]) -> list[dict]:
         if after_call != actions.get(_PRIOR[goal]):
             continue
         status = _flags(facts, _PREREQUISITES[goal])
+        if goal == "box":
+            box_visibility = facts.get("contents_visible")
         if goal == "shelf" and white_reference is None and facts.get("white_bound") is True:
             original_id = facts.get("original_id")
             if _named(original_id):

@@ -51,24 +51,27 @@ def _project(item, mask, z, calibration, rotation):
                 xy_error_m=bound, yaw_rad=item["yaw_rad"], yaw_error_rad=item["yaw_error_rad"])
 
 
-def _clearance(policy, survey, white, radius):
-    """Clearance from a blue disk at the zone midpoint, not at its pickup point."""
+def _clearance(policy, survey, white, radius, placed=None):
+    """Before placement use the target. Afterwards use the measured blue axis."""
     x0, y0, x1, y1 = policy["zone_bounds_m"]
     x, y = (x0 + x1) / 2, (y0 + y1) / 2
+    if placed is not None:
+        x, y = placed["xy_m"]
     a, b, c, d = survey["bounds_m"]
     # Unknown space outside the surveyed domain is treated as occupied.
     distances = [min(x - a, c - x, y - b, d - y), dist((x, y), white["xy_m"]) - radius]
     for left, bottom, right, top in survey["obstacles_m"]:
         distances.append(hypot(max(left - x, x - right, 0), max(bottom - y, y - top, 0)))
     gap = min(distances) - policy["blue_radius_m"]
-    error = max(survey["distance_error_m"], white["xy_error_m"]) + survey["target_error_m"]
+    center_error = survey["target_error_m"] if placed is None else placed["xy_error_m"]
+    error = max(survey["distance_error_m"], white["xy_error_m"]) + center_error
     if not all(_number(v) for v in (*distances, gap, error)):
         raise ValueError("nonfinite clearance")
     return max(0., gap), error, distances[0] < min(distances[1:])
 
 
-def measure_desk(request, view, calibration, policy):
-    """Return only geometry fields requested by a V6Exchange stage/observe packet.
+def measure_desk(request, view, calibration, policy, *, placed=False):
+    """Return requested geometry before placement or on its own effect frame.
 
     All timestamps in seconds are exposure interval bounds on one clock.
     Masks, depth and survey are supplied by the observation owner. Camera
@@ -100,7 +103,8 @@ def measure_desk(request, view, calibration, policy):
             or not _configured(policy, initial["frame_ref"], initial["id"])):
         missing.append("bound_request_or_policy")
         return result()
-    check(req, task_id=_id, call_id=_id, after_call=_id, subgoal_id="stage", kind="observe",
+    check(req, task_id=_id, call_id=_id, after_call=_id, subgoal_id="stage",
+          kind="verify_effect" if placed else "observe",
           execution_authorized=False, scene_version=lambda x: type(x) is int and x > 0,
           fields=lambda x: isinstance(x, list) and "cups" in x and all(map(_id, x)))
     check(calibration, id=_id, frame_id=policy["frame_id"], camera_id=_id, verified=True,
@@ -129,8 +133,9 @@ def measure_desk(request, view, calibration, policy):
         return result()
     image = view["frame_ref"]
     rgb, depth = view["rgb_s"], view["depth_s"]
+    action_key = "action_id" if placed else "box_call_id"
     check(view["settle"], source_ref=_id, clock_id=view["clock_id"], run_id=request["run_id"],
-          task_id=req["task_id"], box_call_id=req["after_call"], verified=True, upper_s=_nonnegative)
+          task_id=req["task_id"], verified=True, upper_s=_nonnegative, **{action_key: req["after_call"]})
     if missing or conflicts:
         return result()
     if image in (initial["frame_ref"], req.get("input_frame")):
@@ -206,13 +211,20 @@ def measure_desk(request, view, calibration, policy):
     white = cups["white"]
     radius = next(i["exterior_radius_m"] for i in view["instances"] if i["color"] == "white")
     try:
-        gap, error, boundary_limited = _clearance(policy, survey, white, radius)
+        gap, error, boundary_limited = _clearance(policy, survey, white, radius, cups["blue"] if placed else None)
     except (ValueError, ArithmeticError):
         conflicts.append("invalid_clearance")
         return result()
     verdict = _margin(gap - policy["grasp_clearance_m"], error)
     diagnostics.update(clearance_m=gap, clearance_error_m=error)
-    if verdict is not True:
+    if placed:
+        # An obstruction at the measured position can disprove a placement.
+        # Unknown space just outside the survey cannot prove a collision.
+        if verdict is not True and boundary_limited:
+            missing.append("placement_clearance")
+        else:
+            cups["blue"].update(clearance_m=gap, clearance_error_m=error)
+    elif verdict is not True:
         (missing if verdict is None or boundary_limited else conflicts).append("target_clearance")
     facts = dict(frame_id=policy["frame_id"], unit="m", angle_unit="rad", fresh_after_settle=True,
                  full_zone_visible=True, blue_bound=True, white_bound=True, current_id=white["id"],

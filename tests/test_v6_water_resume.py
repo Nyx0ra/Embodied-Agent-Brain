@@ -216,3 +216,83 @@ def test_duplicate_clarification_keeps_existing_transition(paused):
     with pytest.raises(ValueError):
         clarify(paused, "zone-B", **old)
     assert paused.snapshot() == snapshot
+
+
+def _pause_with_inventory(task_run, initial, deferred, waters):
+    from scene_memory.v6_log import GOALS
+    plan = dict(task_id="meeting", execution_authorized=False,
+                contract=dict(people=3, profile="d3-619-rehearsal-v1"),
+                nodes=[dict(key=k, skills=list(v), depends_on=None) for k, v in GOALS["01"].items()])
+    run = task_run(plan, plan["task_id"])
+    for n in range(initial, 4):
+        _observe(run, run.next(), _facts(seated=n, waters=waters, last_blocks_water=deferred and n == 2))
+        request = run.next()
+        if request["kind"] == "paused":
+            assert request["reason"] == MISSING_WATER_REGION
+            return run
+        assert request["skill"] == "place_seat"
+        _finish_preview(run, request, dict(seated=n+1, seat_stable=True, aisle_clear=True,
+                                           center_clear=True, faces_screen=True))
+    pytest.fail("expected a pause")
+
+
+@pytest.mark.parametrize("initial,deferred,waters", [
+    (1, False, 0), (2, False, 1), (3, False, 2),
+    (0, True, 0), (1, True, 1), (2, True, 2),
+])
+def test_clarified_inventory_survives_restore_and_finishes_once(task_run, initial, deferred, waters):
+    from scene_memory.v6_exchange import V6Exchange
+    from scene_memory.v6_joint import EvidenceTaskRun
+    from scene_memory.v6_water_clarification import clarify as answer
+
+    native = _pause_with_inventory(task_run, initial, deferred, waters)
+    port = V6Exchange(EvidenceTaskRun.from_native(native.plan, native.snapshot()))
+    anchor = {k: native.state[k] for k in ("task_id", "after_call", "frame_id")}
+    message = dict(anchor, run_id=port.run_id, text="窗边")
+    regions = {"zone-A": ["窗边"]}
+    assert answer(port, dict(message, after_call="wrong"), regions)["status"] == "conflict"
+    assert answer(port, message, regions)["status"] == "accepted"
+    assert answer(port, message, regions)["status"] == "conflict"
+    seats = 2 if deferred else 3
+    expected = ["place_water"] * (3 - waters) + (["place_seat"] if deferred else [])
+    for skill in [*expected, None]:
+        saved = port.checkpoint()
+        port = V6Exchange.resume(native.plan, saved, run_id=port.run_id, latest_sha256=saved["sha256"])
+        run = port.run
+        request = run.next()
+        assert request["kind"] == "observe"
+        _observe(run, request, _facts(seated=seats, waters=waters, region="zone-A",
+                                      last_blocks_water=seats == 2, water_available=waters < 3))
+        action = run.next()
+        if skill is None:
+            assert action["kind"] == "simulation_complete"
+            break
+        assert action["skill"] == skill
+        if skill == "place_water":
+            assert action["parameters"] == {"region": "zone-A"}
+            waters += 1
+            effect = dict(waters=waters, water_placed_region="zone-A", water_stable=True)
+        else:
+            seats += 1
+            effect = dict(seated=seats, seat_stable=True, faces_screen=True)
+        _finish_preview(run, action, dict(effect, aisle_clear=True, center_clear=True))
+    calls = run.state["actions_verified"]
+    prior = native.state["actions_verified"]
+    assert calls[:len(prior)] == prior
+    assert len(set(calls)) == len(calls) == len(prior) + len(expected)
+    review_snapshot("01", run.plan, run.snapshot(), run_id="finished")
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"seated": 3}, "water_seats_changed"), ({"last_blocks_water": False}, "water_path_conflict"),
+    ({"waters": 2}, "water_count_conflict"), ({"water_region": "zone-B"}, "water_region_mismatch"),
+])
+def test_deferred_seat_requires_reconfirmed_progress(task_run, changes, reason):
+    from scene_memory.v6_joint import EvidenceTaskRun
+    native = _pause_with_inventory(task_run, 2, True, 1)
+    run = EvidenceTaskRun.from_native(native.plan, native.snapshot())
+    _clarify(run)
+    facts = _facts(seated=2, waters=1, last_blocks_water=True, region="zone-A")
+    _observe(run, run.next(), dict(facts, **changes))
+    assert run.next()["reason"] == reason
+    assert not run.state["actions_verified"]

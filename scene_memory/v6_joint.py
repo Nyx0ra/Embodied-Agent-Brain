@@ -97,12 +97,19 @@ class EvidenceTaskRun(TaskRun):
     def next(self):
         s = self.state
         if not (s["terminal"] or s["pending"] or s["effect"]):
+            # The native policy asks for missing fields first. Positive evidence
+            # of contents already rules out lifting, even on a partial reply.
+            if s["active"] == "box" and s["observations"].get("box_empty") is False:
+                return self.stop("箱内仍有物品，保留原箱和已完成进度")
             # A partial desk reply can already disprove a safe return. Do not
             # let a missing native field turn this into another camera retry.
-            if (self.task == "05" and s["active"] == "stage" and s["observations"]
-                    and (v6_stage_guard.box_conflict(s, s["observations"])
-                         or s["observations"].get("cable_in_zone") is True)):
-                return self._check_current(v6_stage_guard)
+            if self.task == "05" and s["active"] == "stage" and s["observations"]:
+                facts = s["observations"]
+                blocked = facts.get("center") in ("cable", "occupied") or facts.get("white_unchanged") is False
+                native = ("center", "blue_bound", "white_bound", "white_unchanged", "current_id")
+                if (v6_stage_guard.box_conflict(s, facts) or facts.get("cable_in_zone") is True
+                        or (blocked and any(facts.get(k) is None for k in native))):
+                    return self._check_current(v6_stage_guard)
             if self.task == "02" and s["observations"]:
                 # The native loop completes already-matched layouts and empty
                 # tables without ever queuing a skill. Gate these paths too.
@@ -166,21 +173,37 @@ class EvidenceTaskRun(TaskRun):
 
     def _check_current(self, guard, kind="observe"):
         s = self.state
-        ok, reason = guard.check(s["active"], kind, s, s["observations"])
+        if self.task == "05" and s["active"] == "box":
+            ok, reason = v6_cleanup_guard.box_preconditions(s["observations"])
+        else:
+            ok, reason = guard.check(s["active"], kind, s, s["observations"])
         last = next(e["request"] for e in reversed(s["log"]) if e["event"] == "request")
         s["guard_checks"].append(dict(call_id=last["call_id"], kind=kind, verdict=ok,
                                       reason=reason, frame_id=s["frame_id"]))
         if ok is False:
             return self.stop(reason)
         if ok is not True:
-            return super()._queue(dict(kind="observe", fields=last["fields"], reason=reason))
+            retry = dict(kind="observe", fields=last["fields"], reason=reason)
+            # On resuming a pre-upgrade box observation its request may
+            # still lack contents_visible. Never reuse the old field set.
+            if s["active"] == "box" and kind == "observe":
+                return self._queue(retry)
+            return super()._queue(retry)
         return None
 
     def _queue(self, req):
         s = self.state
         goal, kind = s["active"], req["kind"]
         guard = _GUARDS.get(goal)
-        if guard is None or (goal == "box" and self.task != "03"):
+        if goal == "box" and self.task == "05":
+            # Keep 05's own landing and stage semantics. Only the pre-lift
+            # visibility and empty-box conditions are shared with cleanup.
+            if kind == "observe" and "contents_visible" not in req["fields"]:
+                req = dict(req, fields=[*req["fields"], "contents_visible"])
+            if kind == "skill_preview" and (blocked := self._check_current(guard)):
+                return blocked
+            return super()._queue(req)
+        if guard is None:
             return super()._queue(req)
 
         if kind == "skill_preview" and req["skill"] in _SKILLS | {"stage_bowl", "close_drawer"}:

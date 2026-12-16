@@ -1,4 +1,4 @@
-"""Offline task 03. A verified landing still needs a separate return-to-desk view."""
+"""Shared pre-lift check for 03/05 and task 03 cleanup and return checks."""
 from .action_evidence import _id
 from .meeting_cleanup import _PEDAL_PHASES, _check
 from .v6_log import digest
@@ -72,6 +72,12 @@ def _discard_result(source, facts):
                                  "pedal_released", "stance_stable"))
 
 
+def box_preconditions(facts):
+    """A visible item vetoes a lift even when the remaining interior is hidden."""
+    return _result(_flags(facts, "box_empty", "box_bound", "mat_free", "control_accepted"),
+                   _OK if facts.get("contents_visible") is True else (None, "box_contents_occluded"))
+
+
 def _before_box(discard, facts):
     equipment = facts.get("equipment_ids")
     known = isinstance(equipment, list) and bool(equipment)
@@ -79,9 +85,7 @@ def _before_box(discard, facts):
     return _result(_identity(facts, {key: discard.get(key) for key in ("box_id", "bin_id")}),
                    _unique(ids + (equipment if known else [])),
                    _OK if known else (None, "equipment_reference_missing"),
-                   _flags(facts, "box_empty", "box_bound", "mat_free", "control_accepted", "mat_fits",
-                          "pedal_outside_landing"),
-                   _OK if facts.get("contents_visible") is True else (None, "box_contents_occluded"))
+                   box_preconditions(facts), _flags(facts, "mat_fits", "pedal_outside_landing"))
 
 
 def _landed(source, facts):

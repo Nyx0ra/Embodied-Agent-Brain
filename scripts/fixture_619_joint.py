@@ -28,6 +28,8 @@ def desk_measurement(*, placed=False):
 def supplement(task, call, task_id, *, white=False):
     """Indexed by the original task and input call number, independent of host decisions."""
     if task == "05":
+        if call == 4:
+            return dict(contents_visible=True)
         if call == 7:
             return dict(desk_measurement(), box_call_id=task_id + ".005")
         if call == 9:

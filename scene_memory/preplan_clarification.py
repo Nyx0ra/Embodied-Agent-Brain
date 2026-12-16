@@ -175,6 +175,41 @@ def validate_intent_binding(binding,instruction,context_json,available_skills):
     if len(context_json.encode('utf-8'))>b.token_budget:raise ValueError('clarified context exceeds byte budget')
 
 @dataclass(frozen=True)
+class ObservationTarget:
+    object_id:str
+    fields:tuple[str,...]
+
+
+@dataclass(frozen=True)
+class ObservationRequest:
+    """A request for evidence, not a command or a source of observed values."""
+    task_id:str
+    visit_id:str
+    round:int
+    region_id:str
+    map_version:str
+    observation_id:str
+    source_digest:str
+    targets:tuple[ObservationTarget,...]
+    execution_authorized:Literal[False]=False
+
+
+def _observation_targets(memory, task, query):
+    if query.status not in ('ambiguous','missing_facts','attribute_conflict'):
+        return ()
+    keys = sorted(set(task.get('attributes', {})) | set(task.get('required_attributes', ())))
+    targets = []
+    for candidate in query.candidate_ids:
+        fields = tuple(k for k in keys if len(memory.attribute_values(candidate, k)) != 1)
+        if fields:
+            targets.append(ObservationTarget(candidate, fields))
+    # Even perfect inspection cannot choose between two established matches.
+    if len(query.candidate_ids) - len(targets) >= 2:
+        return ()
+    return tuple(targets)
+
+
+@dataclass(frozen=True)
 class PreplanState:
     task_id:str
     visit_id:str
@@ -190,6 +225,7 @@ class PreplanState:
     current_query_json:str
     history_json:str
     request:PlannerRequest|None
+    observation_request:ObservationRequest|None=None
 
 class _PendingCheckpoint(_Strict):
     """Opt-in pending intent format, not an authenticated execution record."""
@@ -245,17 +281,29 @@ class PreplanSession:
         self._constraints=constraints;self._region=region_id;self._budget=token_budget;self._skills=available_skills
         self._query=_evidence_query(self._memory,self._task,region_id,token_budget)
         self._initial=self._query.context_json();self._round=1;self._history=[];self._seen=set();self._request=None
-        self._status='clarification_required'
+        self._status=self._pending_status(self._query)
         if self._query.status=='ready':
             from scene_memory.planner_bridge import build_planner_request
             self._request=build_planner_request(self._query,instruction,available_skills=available_skills);self._status='ready'
 
+    def _pending_status(self, query):
+        if query.status == 'ambiguous' and not _observation_targets(self._memory, self._task, query):
+            return 'clarification_required'
+        return 'needs_evidence'
+
     def view(self):
         with self._lock:
+            observation = None
+            if self._status == 'needs_evidence':
+                targets = _observation_targets(self._memory, self._task, self._query)
+                if targets:
+                    observation = ObservationRequest(self._task_id, self._visit_id, self._round,
+                        self._region, self._memory.snapshot.map_version, self._memory.snapshot.observation_id,
+                        self._digest, targets)
             return PreplanState(self._task_id,self._visit_id,self._round,self._memory.snapshot.map_version,
                 self._memory.snapshot.observation_id,self._digest,self._instruction,self._question,
                 self._constraints,self._status,self._initial,self._query.context_json(),
-                _json([r.model_dump(mode='json') for r in self._history]),self._request)
+                _json([r.model_dump(mode='json') for r in self._history]),self._request,observation)
 
     def pending_checkpoint(self) -> str:
         """Export pending intent only; no IO, execution or physical-state claim."""
@@ -314,7 +362,7 @@ class PreplanSession:
             if reply.reply_id in self._seen:raise ValueError('reply already consumed')
             if self._request is not None:raise ValueError('pre-planning session already ready')
             _reply_binding(reply,self._task_id,self._visit_id,self._round,self._digest,self._memory)
-            query=self._query;request=None;status='clarification_required'
+            query=self._query;request=None;status=self._pending_status(query)
             history=self._history+[reply]
             if reply.decision=='confirm':
                 query=_selection_query(self._memory,self._task,reply,self._region,self._budget)

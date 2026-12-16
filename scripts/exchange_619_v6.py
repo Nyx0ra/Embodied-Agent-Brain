@@ -10,10 +10,12 @@ from zipfile import ZipFile
 
 from scene_memory.v6_exchange import PROTOCOL, V6Exchange, loads
 from scene_memory.v6_joint import EvidenceTaskRun
+from scene_memory.v6_intake import accept_view, ingest
 from scene_memory.v6_observation import observation_needs
+from scene_memory.v6_preflight import preflight
 from scripts.check_619_demo_routes import block_network
 from scripts.check_619_v6 import ARCHIVE_SHA, _load
-from scripts.fixture_619_joint import placement_policy, reply_for, water_rows
+from scripts.fixture_619_joint import placement_policy, reply_for, supplement, water_rows
 from scripts.fixture_619_transfer_cleanup import after_wait, desk_return
 from scripts.replay_619_v6_host import _compatible, _pairs, _variants, checkout
 
@@ -32,12 +34,17 @@ def _read(path):
     return loads(path.read_text(encoding="utf-8-sig"))
 
 
-def step(session, out):
+def step(session, out, *, instruction=None, receipt=None):
+    check = preflight(session, instruction) if instruction is not None else None
     packet = session.next()
     checkpoint = session.checkpoint()
     out.mkdir(parents=True)
     _write(out / "checkpoint.json", checkpoint)
     _write(out / "request.json", packet)
+    if check is not None:
+        _write(out / "preflight.json", check)
+    if receipt is not None:
+        _write(out / "view_receipt.json", receipt)
     needs = observation_needs(session)
     if needs is not None:
         _write(out / "observation_needs.json", needs)
@@ -51,6 +58,10 @@ def _example(archive, task, scenario, variant):
     additions = {}
     if variant:
         additions = next(data for name, data, _, _ in _variants(task, plan, scenario) if name == variant)
+    elif (task, scenario) == ("05", "lost"):
+        # This synthetic example exercises a lost lift receipt. Supply the
+        # separate visibility fixture only here, never in raw archive replay.
+        additions = {4: supplement(task, 4, plan["task_id"])}
     config = placement_policy() if task == "05" and variant else None
     session = V6Exchange(EvidenceTaskRun(plan, plan["task_id"], placement_policy=config))
     packets, replies = [], []
@@ -93,7 +104,7 @@ def _example(archive, task, scenario, variant):
             receive(dict(anchor, kind="recheck_old_table"))
             rows = after_wait(plan["task_id"], "cleared")
     elif task == "03":
-        rows = [("observe", desk_return())]
+        rows = [("observe", desk_return(closed=scenario == "closed"))]
     for kind, data in rows:
         request = issue()
         if request.get("skill", request["kind"]) != kind:
@@ -141,15 +152,23 @@ def main():
     sample.add_argument("--archive", type=Path, required=True)
     start = sub.add_parser("start")
     start.add_argument("--placement-policy", type=Path)
-    start.add_argument("--after-box", type=Path, help="Task 05 native snapshot after box verification, before the desk request.")
+    native = start.add_mutually_exclusive_group()
+    native.add_argument("--after-box", type=Path, help="Task 05 native snapshot after box verification, before the desk request.")
+    native.add_argument("--water-pause", type=Path, help="Task 01 native snapshot paused for the water region.")
     resume = sub.add_parser("resume")
     resume.add_argument("--checkpoint", type=Path, required=True)
     resume.add_argument("--run-id", required=True)
     resume.add_argument("--latest-sha256", required=True)
-    resume.add_argument("--reply", type=Path, help="Omit to query the outstanding call without reissuing it.")
+    incoming = resume.add_mutually_exclusive_group()
+    incoming.add_argument("--reply", type=Path, help="Omit all inputs to query without reissuing a call.")
+    incoming.add_argument("--view", type=Path, help="Scoped synthetic observation for a local evidence adapter.")
+    resume.add_argument("--view-config", type=Path, help="Owner's table registry or post-box desk inputs.")
     resume.add_argument("--initial-reference", type=Path, help="Task 05 shelf measurement, calibration and target.")
+    incoming.add_argument("--clarification", type=Path, help="Task 01 scoped user text at a water-region pause.")
+    resume.add_argument("--regions", type=Path, help="Registered region IDs and aliases for --clarification.")
     for cmd in (start, resume):
         cmd.add_argument("--plan", type=Path, required=True)
+        cmd.add_argument("--instruction", help="Check this command against the plan before producing a request.")
     for cmd in (sample, start, resume):
         cmd.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -158,26 +177,38 @@ def main():
     if args.command == "examples":
         return examples(args.archive, args.out)
     plan = _read(args.plan)
+    receipt = None
     if args.command == "start":
         policy = _read(args.placement_policy) if args.placement_policy else None
-        if args.after_box:
-            run = EvidenceTaskRun.from_native(plan, _read(args.after_box), placement_policy=policy)
-            if run.task != "05":
-                parser.error("--after-box requires the verified task 05 boundary")
+        if args.after_box or args.water_pause:
+            run = EvidenceTaskRun.from_native(plan, _read(args.after_box or args.water_pause), placement_policy=policy)
+            if run.task != ("05" if args.after_box else "01"):
+                parser.error("wrong native snapshot for this recovery option")
         else:
             run = EvidenceTaskRun(plan, plan["task_id"], placement_policy=policy)
         session = V6Exchange(run)
     else:
         session = V6Exchange.resume(plan, _read(args.checkpoint), run_id=args.run_id,
                                     latest_sha256=args.latest_sha256)
+        if bool(args.clarification) != bool(args.regions):
+            parser.error("use --clarification and --regions together")
+        if args.view_config and not args.view:
+            parser.error("--view-config requires --view")
         if args.initial_reference and not args.reply:
             parser.error("--initial-reference requires the corresponding --reply")
+        if args.clarification:
+            ingest(session, clarification=_read(args.clarification), regions=_read(args.regions))
         if args.reply:
             reference = _read(args.initial_reference) if args.initial_reference else None
             if args.initial_reference and not isinstance(reference, dict):
                 parser.error("--initial-reference must contain a JSON object")
-            session.accept(_read(args.reply), initial_reference=reference)
-    step(session, args.out)
+            ingest(session, reply=_read(args.reply), initial_reference=reference)
+        if args.view:
+            config = _read(args.view_config) if args.view_config else None
+            if args.view_config and not isinstance(config, dict):
+                parser.error("--view-config must contain a JSON object")
+            receipt = accept_view(session, _read(args.view), config)
+    step(session, args.out, instruction=args.instruction, receipt=receipt)
 
 
 if __name__ == "__main__":

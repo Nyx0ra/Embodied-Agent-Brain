@@ -335,7 +335,7 @@ def _cleanup_action(trace, request, data):
         parameters = _parameters(request)
         trace.checked("box_preconditions", call, _all(_equal(request, "target", "empty_box"),
                       _equal(parameters, "destination", "mat"), trace.verdicts.get("discard_end"),
-                      _flags(data, "box_bound", "box_empty", "mat_free", "control_accepted")),
+                      _flags(data, "box_bound", "box_empty", "contents_visible", "mat_free", "control_accepted")),
                       "纸盒处置后仅把已绑定的空大箱提议搬到空垫")
         trace.checked("box_after_pedal", call, trace.verdicts.get("pedal_order"),
                       "搬箱前已核清脚踏投放和站稳时序")

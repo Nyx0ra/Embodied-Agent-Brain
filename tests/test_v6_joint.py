@@ -86,11 +86,17 @@ def test_unknown_receipt_then_forged_verdict_and_recheck():
     assert run.next()["subgoal_id"] == "demo"
 
 
-def stage():
+def before_stage_box():
     run = step(start("05"), dict(bowl_bound=True, shelf_free=True, original_id="white-1", white_bound=True))
     run = step(run, DONE, "shelve_bowl")
-    run = step(run, dict(right_shelf=True, stable=True, withdrawn=True), "verify_effect")
-    run = step(run, dict(box_bound=True, box_empty=True, mat_free=True, control_accepted=True))
+    return step(run, dict(right_shelf=True, stable=True, withdrawn=True), "verify_effect")
+
+
+BOX = dict(box_bound=True, box_empty=True, contents_visible=True, mat_free=True, control_accepted=True)
+
+
+def stage():
+    run = step(before_stage_box(), BOX)
     run = step(run, DONE, "move_box")
     return step(run, dict(box_off_table=True, released=True, withdrawn=True, stable=True,
                           inside_mat=True), "verify_effect")
@@ -189,7 +195,7 @@ def test_wait_rechecks_both_tables_without_resetting_budget(case):
             recheck(run)
 
 
-def landing(**changes):
+def before_cleanup_box():
     extra = cleanup()
     drawer = dict(drawer_open=True, drawer_space=True, bowl_bound=True)
     run = step(start("03"), dict(drawer, bowl_inside=False))
@@ -200,7 +206,30 @@ def landing(**changes):
     run = step(run, dict(bowl_inside=True, drawer_closed=True), "verify_effect")
     run = step(run, dict(extra[7], carton_unique=True, bin_available=True, large_box_distinct=True))
     run = step(run, DONE, "discard_white_carton")
-    run = step(run, dict(extra[9], carton_in_bin=True, lid_closed=True, large_box_kept=True), "verify_effect")
+    return step(run, dict(extra[9], carton_in_bin=True, lid_closed=True, large_box_kept=True), "verify_effect")
+
+
+@pytest.mark.parametrize("begin", [before_cleanup_box, before_stage_box])
+def test_box_needs_same_frame_visibility_and_empty_after_restore(begin):
+    run = begin()
+    before = run.state["done"].copy()
+    facts = {**(cleanup()[10] if run.task == "03" else {}), **BOX}
+    req = run.next()
+    assert {"contents_visible", "box_empty"} <= set(req["fields"])
+    run = feed(run, req, dict(facts, contents_visible=False))
+    retry = run.next()
+    assert retry["attempt"] == 2 and retry["fields"] == req["fields"]
+    assert feed(_reopen(run), retry, facts).next()["skill"] == "move_box"
+    del facts["box_empty"]
+    paused = feed(run, retry, facts).next()
+    assert paused["kind"] == "paused" and paused["completed"] == before
+    run = begin()
+    assert step(run, dict(box_empty=False, contents_visible=False)).next()["kind"] == "paused"
+
+
+def landing(**changes):
+    run = before_cleanup_box()
+    extra = cleanup()
     run = step(run, dict(extra[10], box_bound=True, box_empty=True, mat_free=True, control_accepted=True))
     run = step(run, DONE, "move_box")
     data = dict(extra[12], box_off_table=True, released=True, withdrawn=True, stable=True,
@@ -270,4 +299,4 @@ def test_pinned_archive():
             assert case["variants"]["clarified"]["previews"] == ["place_seat"] * 3 + ["place_water"] * 3
         if case["task"] in ("04", "05"):
             assert case["guarded"]["next"]["kind"] == "observe"
-            assert case["guarded"]["previews"] == ([] if case["task"] == "04" else ["shelve_bowl", "move_box"])
+            assert case["guarded"]["previews"] == ([] if case["task"] == "04" else ["shelve_bowl"])

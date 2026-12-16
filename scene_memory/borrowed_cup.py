@@ -1,4 +1,4 @@
-"""Resolve task 04 roles from scoped, synthetic observations only.
+"""Resolve task 04 roles. The review_cup event protocol is synthetic only.
 
 The caller selects the borrowed-cup task and supplies the departure record
 from its own task memory. The instruction is never evidence of a cup's state.
@@ -21,14 +21,18 @@ def _record(row):
             and row.get("real_dispatch_authorized") is False)
 
 
-def _roles(checkpoint):
-    original = checkpoint.get("original_cups")
-    visible = checkpoint.get("visible_cups")
+def departure_roles(original, visible, visibility):
+    """Infer target and protected colours only from a covered departure inventory."""
     if (original not in (["blue", "white"], ["white", "blue"])
-            or checkpoint.get("cup_area_visibility") != "full"
+            or visibility != "full"
             or not isinstance(visible, list) or len(visible) != 1 or visible[0] not in original):
         return None, None
     return next(color for color in original if color != visible[0]), visible[0]
+
+
+def _roles(checkpoint):
+    return departure_roles(checkpoint.get("original_cups"), checkpoint.get("visible_cups"),
+                           checkpoint.get("cup_area_visibility"))
 
 
 def _objects(row):

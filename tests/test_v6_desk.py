@@ -62,6 +62,7 @@ def _event(events, call):
 def test_bound_synthetic_evidence_keeps_physical_gaps_unknown(desk):
     codes = _codes(desk)
     assert codes["shelf_effect"] == ("supported", "verify-shelf")
+    assert codes["box_proposal"] == ("unknown", "move-box")
     assert codes["box_effect"] == ("supported", "verify-box")
     assert codes["box_invalidation"] == ("supported", "move-box")
     assert codes["desk_reobserve"] == ("supported", "obs-stage")
@@ -71,6 +72,17 @@ def test_bound_synthetic_evidence_keeps_physical_gaps_unknown(desk):
     assert codes["return_to_desk"] == ("unknown", "move-box")
     assert codes["blue_geometry"] == ("unknown", "verify-stage")
     assert codes["white_motion"] == ("unknown", "verify-stage")
+
+
+@pytest.mark.parametrize("visible,expected", [(True, "supported"), (False, "conflict"), (1, "unknown")])
+def test_box_visibility_requires_same_requested_observation(desk, visible, expected):
+    row = _event(desk, "obs-box")
+    row["observed"]["contents_visible"] = visible
+    assert _codes(desk)["box_proposal"][0] == "unknown"
+    desk[desk.index(row) - 1]["request"]["fields"].append("contents_visible")
+    codes = _codes(desk)
+    assert codes["box_proposal"][0] == expected
+    assert codes["box_effect"][0] == "supported"
 
 
 @pytest.mark.parametrize("field,value", [("center", "cable"), ("center", "unknown"),

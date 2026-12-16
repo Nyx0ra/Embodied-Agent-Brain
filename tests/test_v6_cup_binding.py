@@ -102,11 +102,14 @@ def test_small_table_cannot_overwrite_long_table_match_or_skip_search():
                          previous=prev)["status"] == "conflict"
 
 
+@pytest.mark.parametrize("integrated, stage", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("target, protected", [("white", "blue"), ("blue", "white")])
-def test_current_v6_exchange_accepts_each_subset(target, protected):
+def test_current_v6_exchange_accepts_each_subset(target, protected, integrated, stage):
     pytest.importorskip("sgtp.v6.long_task.host")
     from scene_memory.v6_exchange import V6Exchange
     from scene_memory.v6_joint import EvidenceTaskRun
+    from scene_memory.v6_host_provider import accept_cup_view
+    from scene_memory.v6_intake import ingest
     from scene_memory.v6_log import GOALS
     from scripts.fixture_619_joint import reply_for
 
@@ -114,17 +117,35 @@ def test_current_v6_exchange_accepts_each_subset(target, protected):
                 nodes=[dict(key=k, skills=list(v), depends_on=None) for k, v in GOALS["04"].items()])
     port = V6Exchange(EvidenceTaskRun(plan, "task"))
     prev = None
+    demo = ("home", [protected, target], dict(other_unchanged=True, audience_ready=True, bowl_ready=True))
+    staging = [(demo[0], demo[1], dict(demo[2], bowl_ready=False)),
+               ("stage_bowl", [], {}), ("missing", [], {}), ("bowl", [], {})] if stage else []
     for seq, (role, colors, external) in enumerate([
         ("home", [protected], {}), ("long", [], {}), ("small", [target], dict(carry_allowed=True)),
         ("retrieve_cup", [], {}), ("home", [protected, target], dict(other_unchanged=True, returned_same_cup=True)),
-        ("home", [protected, target], dict(other_unchanged=True, audience_ready=True, bowl_ready=True)),
+        *staging, demo,
         ("tilt_empty", [], {}), ("home", [protected, target], dict(other_unchanged=True, tilted=True,
                                                                  returned=True, correct_cup=True))], 1):
         p = port.next()
         req = p["request"]
         if req["kind"] == "skill_preview":
-            assert req["skill"] == role and req["target"] == target
+            assert req["skill"] == role and req["target"] == ("bowl" if role == "stage_bowl" else target)
             reply = reply_for(req, dict(status="completed", stopped=True, returned=True), seq)
+        elif role in ("bowl", "missing"):
+            assert req["kind"] == "verify_effect" and req["fields"] == ["bowl_ready"]
+            obs = measure(p, seq, "home", [], target)
+            obs.update(session="synthetic")
+            proof = dict(call_id=req["after_call"], frame_ref=obs["frame_id"], source_ref="bowl-frame",
+                         independent_of_executor=True, verified=True, ready=True)
+            with pytest.raises(ValueError, match="unlinked"):
+                accept_cup_view(port, dict(obs, bowl=dict(proof, call_id="foreign")), tables=TABLES)
+            obs["bowl"] = dict(proof, verified=role == "bowl")
+            receipt = ingest(port, view=obs, config=TABLES)
+            assert receipt["missing"] == ([] if role == "bowl" else ["bowl_ready"])
+            assert port.run.state["guard_config"]["cup_binding"] == prev
+            saved = port.checkpoint()
+            port = V6Exchange.resume(plan, saved, run_id=port.run_id, latest_sha256=saved["sha256"])
+            continue
         else:
             obs = measure(p, seq, role, colors, target)
             if req["kind"] == "verify_effect":
@@ -133,6 +154,19 @@ def test_current_v6_exchange_accepts_each_subset(target, protected):
                 obs["action_identity"] = dict(proof, call_id="wrong")
                 assert bind_cups(p, obs, tables=TABLES, previous=prev)["status"] == "conflict"
                 obs["action_identity"] = proof
+            if integrated:
+                obs.update(session="synthetic", independent=external)
+                saved = port.checkpoint()
+                for invalid in (dict(obs, run_id="another"), dict(obs, independent={"cup_empty": True})):
+                    with pytest.raises(ValueError):
+                        accept_cup_view(port, invalid, tables=TABLES)
+                    assert port.checkpoint() == saved
+                assert ingest(port, view=obs, config=TABLES)["missing"] == []
+                saved = port.checkpoint()
+                port = V6Exchange.resume(plan, saved, run_id=port.run_id, latest_sha256=saved["sha256"])
+                prev = port.run.state["guard_config"]["cup_binding"]
+                assert prev["frames"][-1] == obs["frame_id"]
+                continue
             result = bind_cups(p, obs, tables=TABLES, previous=prev)
             assert result["status"] == "ready", result
             assert not external.keys() & result["facts"].keys()

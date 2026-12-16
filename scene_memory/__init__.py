@@ -174,6 +174,15 @@ class SceneMemory:
             unknown_fields=unknown,
         )
 
+    def attribute_values(self, object_id: str, key: str) -> set[str]:
+        """Only singleton, known values can prove or disprove a constraint."""
+        values = {f.value for f in self.facts if f.subject_id == object_id and f.predicate == key}
+        if len(values) == 1:
+            value = next(iter(values))
+            if value.strip().lower() == "unknown" or (key == "has_items" and value not in {"true", "false"}):
+                return set()
+        return values
+
     def query_context(self, task: Mapping[str, Any], region_id: str, token_budget: int, *,
                       context_object_ids: tuple[str, ...] = ()) -> QueryResult:
         """Query a target, optionally retaining explicit same-source role objects.
@@ -202,18 +211,19 @@ class SceneMemory:
             return self._result("target_missing", missing=("target",))
         attributes = task.get("attributes", {})
         if attributes and len(candidates) > 1:
-            # A candidate lacking evidence may also satisfy the requested
-            # property; only complete evidence for all candidates can bind it.
-            if all(all(len({f.value for f in self.facts if f.subject_id == candidate
-                            and f.predicate == key}) == 1 for key in attributes)
-                       for candidate in candidates):
-                candidates = tuple(candidate for candidate in candidates if all(
-                    any(f.subject_id == candidate and f.predicate == key and f.value == value
-                        for f in self.facts) for key, value in attributes.items()))
+            # A known mismatch excludes this object even when other fields
+            # are unresolved. Never count an unknown as a negative finding.
+            def possible(candidate):
+                for key, expected in attributes.items():
+                    values = self.attribute_values(candidate, key)
+                    if len(values) == 1 and expected not in values:
+                        return False
+                return True
+            candidates = tuple(candidate for candidate in candidates if possible(candidate))
         if len(candidates) > 1:
             requested = set(task.get("required_attributes", ())) | set(attributes)
             unknown = tuple(sorted(key for key in requested if any(
-                len({f.value for f in self.facts if f.subject_id == candidate and f.predicate == key}) != 1
+                len(self.attribute_values(candidate, key)) != 1
                 for candidate in candidates)))
             required_ids = set(task.get("required_fact_ids", ()))
             included = set(candidates) | set(context_object_ids) | {f.subject_id for f in self.facts
@@ -252,8 +262,7 @@ class SceneMemory:
         if conflicting_attributes:
             return self._result("attribute_conflict", candidates=candidates,
                                 unknown=conflicting_attributes, followup=True)
-        absent_attributes = tuple(sorted(key for key in attributes if not any(
-            f.subject_id == selected and f.predicate == key for f in self.facts)))
+        absent_attributes = tuple(sorted(key for key in attributes if not self.attribute_values(selected, key)))
         if absent_attributes:
             return self._result("missing_facts", selected=selected, candidates=candidates,
                                 unknown=absent_attributes, followup=True)
@@ -291,8 +300,7 @@ class SceneMemory:
                             selected_ids.add(endpoint)
                             changed = True
         objects = tuple(self.describe(i) for i in sorted(selected_ids))
-        unknown = tuple(sorted((required_attributes - {f.predicate for f in self.facts if f.subject_id == selected})
-                               | conflicting_required))
+        unknown = tuple(sorted(key for key in required_attributes if len(self.attribute_values(selected, key)) != 1))
         status = "attribute_conflict" if conflicting_required else "missing_facts" if missing or unknown else "ready"
         result = self._result(status, selected=selected, candidates=candidates, objects=objects,
                               relations=tuple(chosen_relations), facts=chosen_facts, missing=missing,
