@@ -483,7 +483,10 @@ class ShelfBowlEffect:
         if not continuous:
             checks = dict(released=None, stable=None, in_goal_zone=None)
             reason = "discontinuous or conflicting placement evidence"
-        evidence = dict(scope=scope, view=view, observations=results, checks=checks, reason=reason)
+        # Preserve the original detection hash used to join existing review windows.
+        observations = [dict(row, visible=frame.get("visible"), identity_verified=frame.get("identity_verified"))
+                        for row, frame in zip(results, frames)]
+        evidence = dict(scope=scope, view=view, observations=observations, checks=checks, reason=reason)
         if moving and continuous:
             evidence["moving_view"] = _moving_diagnostics(results, times, boxes, images, frames, view)
         raw = _json(evidence)

@@ -5,13 +5,13 @@ in seconds. Process records come from independent observations of the
 action, never from the skill receipt. Delivery order has no time meaning.
 """
 from .action_evidence import _id
+from .box_landing import _LANDING, _order
 from .desk_placement import _vector
 from .meeting_cleanup import _PEDAL_PHASES
 from .v6_cleanup_guard import _history
 from .v6_host_provider import _pending, _send
 from .v6_log import digest
 
-_LANDING = ("lift", "contact", "stable", "release", "withdraw")
 _RETURN = ("returned", "settled")
 
 
@@ -23,16 +23,6 @@ def _require(condition, reason):
 def _interval(value):
     _require(_vector(value, 2) and 0 <= value[0] <= value[1], "invalid time bounds")
     return value
-
-
-def _order(events, names):
-    """False for a proven reversal, None for missing or overlapping bounds."""
-    known = [(i, events[k]) for i, k in enumerate(names) if k in events]
-    if any(a[0] > b[1] for i, a in known for j, b in known if i < j):
-        return False
-    if len(known) == len(names) and all(a[1] < b[0] for (_, a), (_, b) in zip(known, known[1:])):
-        return True
-    return None
 
 
 def _events(view, names, ids, anchor):

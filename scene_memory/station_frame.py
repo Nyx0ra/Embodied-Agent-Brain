@@ -42,6 +42,38 @@ def _time(value):
         return False
 
 
+def coral_capture_problem(meta, checksum, size):
+    """Check the metadata returned by V5 capture_frame against the original JPEG."""
+    if (not isinstance(meta, dict) or not all(_named(meta.get(k)) and meta[k] == meta[k].strip()
+                                               for k in ("serial", "session"))
+            or any(type(meta.get(k)) is not int or meta[k] < 0 for k in ("baseline_frame_id", "frame_id"))
+            or not all(_time(meta.get(k)) for k in
+                       ("device_timestamp_ms", "baseline_timestamp_ms", "producer_age_s"))
+            or meta.get("image_size") != [640, 480] or size != (640, 480)
+            or meta.get("sha256") != checksum):
+        return "invalid_coral_metadata"
+    if (meta["frame_id"] <= meta["baseline_frame_id"] or meta["producer_age_s"] > .25
+            or meta["device_timestamp_ms"] <= meta["baseline_timestamp_ms"]):
+        return "coral_frame_not_advancing"
+    return None
+
+
+def normalize_initial_coral_frame(rgb: bytes, meta: dict) -> dict:
+    """Validate a single capture_frame return without inventing stop or camera call IDs."""
+    size = validate_rgb_image(rgb, "image/jpeg")
+    digest = sha256(rgb).hexdigest()
+    problem = coral_capture_problem(meta, digest, size)
+    if problem:
+        raise ValueError(problem)
+    if (any(meta.get(k) for k in ("synthetic", "simulated", "archived", "preview_only", "error"))
+            or meta.get("source_kind") in ("synthetic", "simulated", "map", "manual_reference")):
+        raise ValueError("not_an_initial_camera_frame")
+    return dict(resource_id=f"coral:{meta['serial']}:{meta['session']}:{meta['frame_id']}",
+                image_sha256=digest, session=meta["session"], frame_id=meta["frame_id"],
+                device_timestamp_ms=meta["device_timestamp_ms"], exposure_verified=False,
+                post_settled_verified=False)
+
+
 def normalize_coral_frame(
     rgb: bytes,
     meta: dict,

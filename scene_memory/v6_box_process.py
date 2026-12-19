@@ -1,18 +1,14 @@
 """Bind task 05's independent carrying and landing observations to its original action."""
 
 from .action_evidence import _id
+from .box_landing import _HOLD, _LANDING, _PHASES, _hold_covers_landing, _order
 from .v6_alignment import _convert_interval
-from .v6_cleanup_input import _LANDING, _order
 from .v6_desk import _EFFECTS
 from .v6_feedback import _required, _review
 from .v6_host_provider import _pending
 from .v6_log import _matches, _require, digest
 from .v6_navigation import _STATION
 from .v6_stage_guard import _action_input
-
-
-_HOLD = "continuous_two_hand_hold"
-_PHASES = (*_LANDING, _HOLD)
 
 
 def requires(pending):
@@ -116,8 +112,7 @@ def prepare(port, pending, view, process, profile):
              and action["control_accepted"][1] < times[_HOLD][0]
              and action["grasp"][1] < times["lift"][0] <= times["lift"][1] < action["arrived"][0]
              and action["arrived"][1] < times["contact"][0]
-             and hold[0] <= times["lift"][0] and times["contact"][1] <= hold[1]
-             and times[_HOLD][1] < times["release"][0],
+             and _hold_covers_landing(times, hold),
              "box lift, two-hand coverage or mat contact is outside the supported carry window")
     _require(times["stable"][1] < action["release"][0] <= times["release"][0]
              and times["release"][1] <= action["release"][1] < times["withdraw"][0]

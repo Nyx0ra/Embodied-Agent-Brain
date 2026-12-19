@@ -1,5 +1,26 @@
 # 619 五条任务的离线回放
 
+## TopAgent 五链复核
+
+用 [story_registry](scene_memory/topagent_story_host.py) 连接观察、对象绑定、单步检查与效果核验。用 [start_reviewed](scene_memory/topagent_session.py) 保留提交前复核。首次观测、场景变化、证据失效或动作交还后，由宿主重新读取当前建议。未取得独立终态时，动作回执只能用于判断交接进度。
+
+默认使用示例技能名和示例启动路径。现场目录、私有宿主、服务配置、模型响应和现场图像均未随仓库发布。已有对应版本 TopAgent 的开发者可在启动 Python 之前指定本机清单。程序核对五项已发布技能的标识摘要和整数步数。缺项、改名或步数变化会阻止接入。第六项仅为未发布示例。启动路径仍是示例，不能用于下发或证明部署。
+
+先按 [README](README.md) 准备离线依赖。以下 PowerShell 示例假设 TopAgent v1.2.5 独立检出在相邻目录，且已按宿主说明配置固定选择器。保留原有上游依赖路径。
+
+~~~powershell
+$hostRoot = (Resolve-Path ../TopAgent).Path
+$env:PYTHONPATH = "$hostRoot;$env:PYTHONPATH"
+$env:BRAIN_619_RELEASE = (Resolve-Path ../TopAgent/agent_v1/g1_release.json).Path
+python -B scripts/run_fast_tests.py tests/test_topagent_story_host.py tests/test_topagent_readonly.py -rs
+~~~
+
+未指定清单时，部分宿主测试会使用匹配的示例目录验证回执。现场清单与示例不匹配时，运行代码仍会拒绝预览。独立规则可用下面的命令检查。
+
+```powershell
+python -B scripts/run_fast_tests.py tests/test_topagent_desk_story.py tests/test_topagent_guest_story.py tests/test_topagent_table_story.py tests/test_topagent_cleanup_story.py tests/test_topagent_borrow_story.py -rs
+```
+
 ## 03、05 选箱与搬箱前补看
 
 **宿主先读 `PreplanSession.view().status`。** 底层 `query_context` 的 `ambiguous` 只表示仍有多个候选，直接据此询问用户会漏掉补看分支。只按口令给出的约束筛选。下表假设蓝箱已证实为空，两个箱子的颜色均已确认。

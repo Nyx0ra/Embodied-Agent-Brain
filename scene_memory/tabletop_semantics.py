@@ -161,7 +161,7 @@ class TabletopDetector:
             raise ValueError("unsupported tabletop label")
         return _TargetView(self, target)
 
-    def inspect(self, data: bytes, *, raw_dir=None) -> dict:
+    def inspect(self, data: bytes, *, raw_dir=None, include_context=False) -> dict:
         media = "image/png" if isinstance(data, bytes) and data.startswith(b"\x89PNG") else "image/jpeg"
         size = validate_rgb_image(data, media)
         with Image.open(BytesIO(data)) as image:
@@ -170,8 +170,7 @@ class TabletopDetector:
         if raw_dir is not None:
             raw_dir = Path(raw_dir)
             raw_dir.mkdir(parents=True, exist_ok=False)
-        rows = []
-        digests = []
+        predictions = []
         for name, tensor in (("original", batch), ("reflected", batch[:, :, :, ::-1])):
             try:
                 logits, boxes = self.session.run(["logits", "pred_boxes"], {"pixel_values": np.ascontiguousarray(tensor)})
@@ -179,12 +178,26 @@ class TabletopDetector:
                 raise ValueError("local semantic inference failed") from error
             if raw_dir is not None:
                 np.savez(raw_dir / (name + ".npz"), logits=logits, pred_boxes=boxes)
-            digests.append(sha256(logits.tobytes() + boxes.tobytes()).hexdigest())
-            rows.append(_decode(logits, boxes, size, name == "reflected"))
+            predictions.append((logits, boxes))
+        return self._classify(data, size, predictions, include_context)
+
+    @classmethod
+    def _classify(cls, data, size, predictions, include_context):
+        """Decode the original and reflected tensors in that order, also for archived runs."""
+        if len(predictions) != 2:
+            raise ValueError("expected original and reflected predictions")
+        rows = [_decode(logits, boxes, size, bool(i)) for i, (logits, boxes) in enumerate(predictions)]
+        digests = [sha256(logits.tobytes() + boxes.tobytes()).hexdigest() for logits, boxes in predictions]
         common = dict(scope="semantic_2d_only", image_sha256=sha256(data).hexdigest(), model_sha256=MODEL_SHA,
                       width=size[0], height=size[1], output_sha256=digests)
-        results = {label: dict(**common, profile_id=self.for_target(label).profile_id, **_select(rows, label, size))
-                   for label in LABELS}
+        categories = LABELS.copy()
+        if include_context:
+            # The pinned model calls these classes diningtable and tvmonitor.
+            # Reuse both passes and all existing rejection criteria.
+            categories.update(table=60, screen=62)
+        results = {label: dict(**common, profile_id=sha256(f"{cls.profile_id}/{label}".encode()).hexdigest(),
+                               **_select_class(rows, label, size, index))
+                   for label, index in categories.items()}
         # Grey contours may suggest regions for a clearer view. A cup rim is
         # not a bowl detection and cannot change the semantic verdict.
         if results["bowl"]["status"] in ("poor_quality", "not_detected"):
