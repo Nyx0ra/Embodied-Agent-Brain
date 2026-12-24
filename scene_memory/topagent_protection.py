@@ -4,6 +4,60 @@ from .action_evidence import _id
 from .v6_log import _matches
 
 
+def cup_constraint(report, state):
+    """Propose a native constraint from an already reviewed role, never from color alone.
+
+    The role may come from an earlier station. It can only restrict use of an
+    object. A more specific issuer constraint still has to pass the host checks.
+    """
+    if report.get("story") not in ("04", "05") or report.get("decision") != "review_action":
+        return None
+    reference = report.get("protection") or {}
+    color, instance = reference.get("color"), reference.get("instance_id")
+    links = reference.get("observations")
+    if (color not in ("white", "blue") or not _id(instance) or not isinstance(links, dict)
+            or instance == report.get("target") or state.get("protections")):
+        return None
+    for requirement in state.get("object_requirements", ()):
+        if not requirement.get("protect") or requirement.get("target_label") != "cup":
+            continue
+        # A contrast such as "the other cup" needs a positive reference in
+        # the native session. Never rewrite it into a color preference.
+        if (any(requirement.get(k) for k in ("other", "borrowed", "plural"))
+                or requirement.get("attributes") not in (None, {}, {"color": color})):
+            return None
+    targets = {v for k, v in report.get("bindings", {}).items() if k.endswith("_id")}
+    newer_ids = set()
+    for obs in reversed(state.get("observations", ())):
+        oid = links.get(obs.get("observation_id"))
+        if not _id(oid):
+            newer_ids.update(obs.get("data", {}).get("objects", {}))
+            continue
+        objects = obs["data"]["objects"]
+        if (oid in targets or oid in newer_ids or obs.get("subject") != "world"
+                or not _matches(objects.get(oid), noun="cup", color=color)
+                or any(k != oid and item.get("noun") == "cup"
+                       and item.get("color") in (color, None, "", "unknown") for k, item in objects.items())):
+            return None
+        goal = dict(id="protection", kind="constraint", goal=f"Leave the {color} cup untouched",
+                    protected_ids=[oid])
+        if "object_requirements" in state:
+            goal["required_objects"] = [dict(target_label="cup", attributes=dict(color=color))]
+        return goal
+    return None
+
+
+def pending_protection_queries(checks):
+    """Request native discovery when a later view no longer shows a protected cup."""
+    queries = []
+    for row in checks:
+        if _matches(row, status="not_queried", protect=True, target_label="cup"):
+            query = dict(target_label="cup", attributes=dict(row.get("attributes", {})))
+            if query not in queries:
+                queries.append(query)
+    return queries
+
+
 def matches_protected_action(actual, expected, *, legacy_protected_id=None):
     """Read old action journals that included the checked protection reference."""
     if isinstance(actual, dict) and "protected_id" in actual:

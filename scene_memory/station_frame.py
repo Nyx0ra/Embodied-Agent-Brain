@@ -1,4 +1,4 @@
-"""Validate an existing CORAL color frame without requesting or moving hardware."""
+"""Validate saved CORAL and DexHand frames without requesting or moving hardware."""
 
 from __future__ import annotations
 
@@ -42,6 +42,46 @@ def _time(value):
         return False
 
 
+CAMERA_KINDS = ("coral", "coral_rgb", "dexhand")
+_DEXHAND_FIELDS = ("dexhand", "baseline_dexhand", "web_frame_id", "baseline_web_frame_id",
+                   "depth_sha256", "depth_file")
+
+
+def camera_source(row, *, default=None):
+    """Legacy V5 captures omit the source. A DexHand capture must declare it."""
+    kind = row.get("source_kind", default)
+    if kind == "dexhand":
+        return kind
+    if kind in ("coral", "coral_rgb") and not any(key in row for key in _DEXHAND_FIELDS):
+        return "coral"
+    return None
+
+
+def camera_linked(data):
+    """Bind a host observation or inventory to the correct camera namespace."""
+    source = camera_source(data)
+    if source is None or (source == "dexhand" and (
+            type(data.get("web_frame_id")) is not int or data["web_frame_id"] <= 0)):
+        return False
+    return (type(data.get("frame_id")) is int and data["frame_id"] >= 0
+            and _named(data.get("source_id")) and _named(data.get("camera_session"))
+            and data.get("evidence_ref") ==
+            f"{source}:{data['source_id']}:{data['camera_session']}:{data['frame_id']}")
+
+
+def same_camera_service(previous, current, *, capture=False):
+    """Check service continuity in addition to device/session and exposure checks."""
+    source = camera_source(previous)
+    if source is None or source != camera_source(current, default="coral" if capture else None):
+        return False
+    if source != "dexhand":
+        return True
+    old = previous.get("web_frame_id")
+    new = current.get("baseline_web_frame_id" if capture else "web_frame_id")
+    return (type(old) is int and type(new) is int and old > 0
+            and (old <= new if capture else old < new))
+
+
 def coral_capture_problem(meta, checksum, size):
     """Check the metadata returned by V5 capture_frame against the original JPEG."""
     if (not isinstance(meta, dict) or not all(_named(meta.get(k)) and meta[k] == meta[k].strip()
@@ -65,13 +105,21 @@ def normalize_initial_coral_frame(rgb: bytes, meta: dict) -> dict:
     problem = coral_capture_problem(meta, digest, size)
     if problem:
         raise ValueError(problem)
-    if (any(meta.get(k) for k in ("synthetic", "simulated", "archived", "preview_only", "error"))
-            or meta.get("source_kind") in ("synthetic", "simulated", "map", "manual_reference")):
+    source = camera_source(meta, default="coral")
+    if source is None or any(meta.get(k) for k in ("synthetic", "simulated", "archived", "preview_only", "error")):
         raise ValueError("not_an_initial_camera_frame")
-    return dict(resource_id=f"coral:{meta['serial']}:{meta['session']}:{meta['frame_id']}",
-                image_sha256=digest, session=meta["session"], frame_id=meta["frame_id"],
-                device_timestamp_ms=meta["device_timestamp_ms"], exposure_verified=False,
-                post_settled_verified=False)
+    frame = dict(resource_id=f"{source}:{meta['serial']}:{meta['session']}:{meta['frame_id']}",
+                 image_sha256=digest, session=meta["session"], frame_id=meta["frame_id"],
+                 device_timestamp_ms=meta["device_timestamp_ms"], exposure_verified=False,
+                 post_settled_verified=False)
+    if source == "dexhand":
+        from .field_camera import validate_dexhand_metadata
+
+        validate_dexhand_metadata(meta)
+        if meta["dexhand"]["jpg"] != len(rgb):
+            raise ValueError("dexhand_jpeg_length_mismatch")
+        frame["web_frame_id"] = meta["web_frame_id"]
+    return frame
 
 
 def normalize_coral_frame(
@@ -97,7 +145,8 @@ def normalize_coral_frame(
     contains no such bounds, even when the device timestamp increases.
     """
     if (not _named(stop_record_id) or not _named(expected_session)
-            or type(meta) is not dict or meta.get("session") != expected_session):
+            or type(meta) is not dict or meta.get("session") != expected_session
+            or camera_source(meta, default="coral") != "coral"):
         raise ValueError("missing stop or mismatched camera session")
     frame_id = meta.get("frame_id")
     if (type(frame_id) is not int or frame_id < 0

@@ -4,7 +4,7 @@ import re
 
 from core.structured_output import strict_json
 from .action_evidence import _id
-from .station_frame import _time
+from .station_frame import _time, camera_linked, same_camera_service
 from .topagent_skills import DOCUMENTED, SHELF
 from .v6_log import _matches
 
@@ -43,11 +43,11 @@ def shelf_control_returned(ctx, receipt):
 
 
 def _coral(data):
-    return (_external(data) and data.get("source_kind") in ("coral", "coral_rgb")
+    """Legacy predicate shared by the shelf, cup and story evaluators."""
+    return (_external(data) and camera_linked(data)
             and _id(data.get("source_id")) and _id(data.get("camera_session"))
-            and type(data.get("frame_id")) is int and data["frame_id"] >= 0
             and _time(data.get("device_timestamp_ms"))
-            and data.get("evidence_ref") == f"coral:{data['source_id']}:{data['camera_session']}:{data['frame_id']}"
+            and isinstance(data.get("image_sha256"), str)
             and re.fullmatch("[0-9a-f]{64}", data.get("image_sha256", "")))
 
 
@@ -79,7 +79,8 @@ def _latest_frame(ctx):
             continue
         older = prior["data"]
         if prior["subject"] == "world" and prior["seq"] >= before["seq"]:
-            if (not _coral(older) or older["camera_session"] != data["camera_session"]
+            if (not _coral(older) or not same_camera_service(older, data)
+                    or older["camera_session"] != data["camera_session"]
                     or older["source_id"] != data["source_id"] or older["frame_id"] >= data["frame_id"]
                     or older["device_timestamp_ms"] >= data["device_timestamp_ms"]):
                 return None

@@ -8,7 +8,7 @@ import math
 from PIL import Image
 
 from .action_evidence import _id
-from .preplan_clarification import ObservationRequest
+from .observation_request import ObservationRequest
 from .station_frame import coral_capture_problem
 from .v6_log import digest
 

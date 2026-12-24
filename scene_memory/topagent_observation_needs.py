@@ -2,6 +2,7 @@
 import re
 
 from .action_evidence import _id
+from .station_frame import CAMERA_KINDS, camera_linked, camera_source
 from .topagent_cups import _linked
 from .topagent_relations import review_relations
 from .v6_chains import _cups, _swap_step
@@ -10,7 +11,6 @@ from .v6_log import digest
 
 _FRAME_KEYS = ("run_id", "task_id", "observation_call_id", "evidence_ref", "image_sha256")
 _ARCHIVES = ("model_observation", "archived_rgb", "archived_rgbd")
-_CAMERAS = ("coral", "coral_rgb")
 _FLAGS = ("synthetic", "simulated", "preview_only")
 _SHELF_FACTS = ("pink_bowl_candidate", "bowl_direct_table", "rack_candidate",
                 "layer_2_boundaries", "layer_2_free")
@@ -41,20 +41,20 @@ def _input_issue(data):
     kind = data.get("source_kind")
     objects = data.get("objects")
     frames = data.get("frames")
-    if kind not in (*_CAMERAS, *_ARCHIVES) or any(data.get(k) for k in _FLAGS):
+    if kind not in (*CAMERA_KINDS, *_ARCHIVES) or any(data.get(k) for k in _FLAGS):
         return "single_camera_observation_required"
     if not isinstance(objects, dict) or any(not isinstance(item, dict) for item in objects.values()):
         return "invalid_inventory"
     if frames is not None and (not isinstance(frames, list) or len(frames) != 1
                                or type(frames[0]) is not int or frames[0] < 0):
         return "single_camera_observation_required"
-    if kind in _CAMERAS:
+    if kind in CAMERA_KINDS:
         frame = data.get("frame_id")
         if (data.get("archived") or data.get("synthetic") is not False
                 or not all(_id(data.get(k)) for k in (*_FRAME_KEYS, "source_id", "camera_session"))
                 or not _sha(data.get("image_sha256")) or type(frame) is not int or frame < 0
                 or type(data.get("scene_version")) is not int or data["scene_version"] < 0
-                or data["evidence_ref"] != f"coral:{data['source_id']}:{data['camera_session']}:{frame}"
+                or not camera_linked(data)
                 or frames is not None and frames != [frame]):
             return "missing_or_conflicting_frame_link"
         image_hash = data["image_sha256"]
@@ -67,14 +67,15 @@ def _input_issue(data):
     if receipt is not None and (not isinstance(receipt, dict)
             or receipt.get("provider") != "local_cpu" or not isinstance(receipt.get("context"), dict)
             or data.get("receipt_sha256") != digest(receipt)
-            or any(receipt["context"].get(k) != data.get(k) for k in _FRAME_KEYS)):
+            or any(receipt["context"].get(k) != data.get(k) for k in (*_FRAME_KEYS, "web_frame_id"))):
         return "missing_or_conflicting_detector_link"
     for oid, item in objects.items():
         if (not _id(oid) or item.get("id", oid) != oid or item.get("object_id", oid) != oid
                 or not _id(item.get("noun")) or any(item.get(k) for k in _FLAGS)
                 or item.get("source_kind") in ("map", "synthetic", "simulated", "manual_reference")
+                or item.get("source_kind") in CAMERA_KINDS and camera_source(item) != camera_source(data)
                 or any(key in item and item[key] != data.get(key) for key in
-                       ("run_id", "task_id", "observation_call_id", "frame_id", "evidence_ref"))
+                       ("run_id", "task_id", "observation_call_id", "frame_id", "web_frame_id", "evidence_ref"))
                 or "image_sha256" in item and item["image_sha256"] != image_hash):
             return "invalid_or_foreign_object"
     return None
@@ -234,7 +235,7 @@ def _cup_parts(data, evidence, candidates, supports):
     if (not _linked(obs, evidence, data.get("run_id"), data.get("task_id"))
             or any(key in evidence and evidence[key] != data.get(key) for key in
                    ("observation_call_id", "scene_version", "receipt_sha256", "map_version", "after_call_id",
-                    "frame_id", "camera_session"))):
+                    "frame_id", "web_frame_id", "camera_session"))):
         return {key: dict(fact, status="conflict", reason="unlinked_cup_review") for key, fact in facts.items()}
     source = _relation_provenance(evidence)
     selected = evidence.get("object_id")
@@ -344,7 +345,7 @@ def observation_needs(inventory, task, *, cup_evidence=None):
                      if state == "conflict"]
     followups = [dict(fact=key, **value["followup"]) for key, value in facts.items() if "followup" in value]
     return dict(task=task, status="needs_observation" if followups else "facts_established",
-                observation={key: inventory[key] for key in (*_FRAME_KEYS, "source_kind", "source_id", "frame_id",
+                observation={key: inventory[key] for key in (*_FRAME_KEYS, "source_kind", "source_id", "frame_id", "web_frame_id",
                                                              "frames", "receipt_sha256", "archived", "model",
                                                              "observation_id", "scene_version", "after_call_id")
                              if key in inventory},

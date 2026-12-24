@@ -7,6 +7,7 @@ from copy import deepcopy
 
 from .action_evidence import _id
 from .desk_placement import _vector
+from .station_frame import same_camera_service
 from .topagent_cycle import cycle_advice, handoff_problem, observation_cutoff, original_receipt, stopped
 from .topagent_effect import _coral, _external
 from .topagent_protection import validate_story_protection
@@ -83,7 +84,8 @@ def _reviewed_world(session, obs, review, previous, stations):
              and observed["settled_seq"] < obs["seq"], "unlinked_native_observation")
     if previous:
         old = previous["data"]
-        _require(_matches(data, **{k: old[k] for k in ("map_version", "clock_id", "camera_session", "source_id")})
+        _require(same_camera_service(old, data)
+                 and _matches(data, **{k: old[k] for k in ("map_version", "clock_id", "camera_session", "source_id")})
                  and all(data[k] > old[k] for k in ("exposure_ns", "device_timestamp_ms", "frame_id", "scene_version"))
                  and obs["seq"] > previous["seq"], "replayed_or_changed_observation_source")
     _require(_external(review) and review.get("source_kind") in ("visual_review", "rgbd", "sensor_review")

@@ -10,6 +10,7 @@ from core.structured_output import strict_json
 from .action_evidence import _id
 from .cup_memory_trial import choose, remember
 from .desk_placement import _number, _vector
+from .station_frame import same_camera_service
 from .topagent_effect import _coral, _external, _latest_frame
 from .topagent_memory import _cups as slot_view, _station_view, _visible, review_action
 from .topagent_native_slot import NATIVE_SLOT_SKILL, project_slot_args
@@ -134,6 +135,7 @@ def review_cup_step(session, step_id, goal, evidence, *, invalidated_seq=None,
     if skill == "retrieve_cup":
         start = next((o for o in state["observations"] if o["observation_id"] == departure), None)
         if (not start or start["seq"] >= obs["seq"] or not _coral(start["data"])
+                or not same_camera_service(start["data"], data)
                 or not _matches(start["data"], run_id=state["run_id"], task_id=state["task_id"],
                                 map_version=data["map_version"], synthetic=False)
                 or start["data"]["image_sha256"] == data["image_sha256"]):

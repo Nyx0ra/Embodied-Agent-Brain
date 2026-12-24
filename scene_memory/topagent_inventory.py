@@ -11,14 +11,14 @@ from pathlib import Path
 import re
 
 from .action_evidence import _id
-from .station_frame import validate_rgb_image
+from .station_frame import camera_linked, validate_rgb_image
 from .topagent_relations import review_relations
 from .topagent_scene import table_source
 from .v6_log import _matches, _require, digest
 
 
 _LINK = ("run_id", "task_id", "observation_call_id", "evidence_ref", "image_sha256")
-_CONTEXT = _LINK + ("camera_session", "source_id", "frame_id", "scene_version",
+_CONTEXT = _LINK + ("camera_session", "source_id", "frame_id", "web_frame_id", "scene_version",
                     "map_version", "after_call_id", "device_timestamp_ms")
 _ROW = {"id", "label", "color", "kind", "confidence", "on_id", "evidence", "boxes", "px"}
 
@@ -86,20 +86,20 @@ def archive_inventory(record):
 
 def _context(jpeg, data, frame):
     _require(type(frame) is int and frame >= 0
-             and validate_rgb_image(jpeg, "image/jpeg") == (640, 480), "wrong CORAL frame or size")
-    _require(_matches(data, source_kind="coral", synthetic=False, frame_id=frame,
+             and validate_rgb_image(jpeg, "image/jpeg") == (640, 480), "wrong camera frame or size")
+    _require(data.get("source_kind") in ("coral", "dexhand") and camera_linked(data)
+             and _matches(data, synthetic=False, frame_id=frame,
                       image_sha256=sha256(jpeg).hexdigest(), objects={})
              and "inventory_scope" not in data and type(data.get("scene_version")) is int
              and data["scene_version"] >= 0 and all(_id(data.get(k)) for k in
                  (*_LINK, "source_id", "camera_session"))
-             and data["evidence_ref"] == f"coral:{data['source_id']}:{data['camera_session']}:{frame}"
              and not any(data.get(k) for k in ("archived", "simulated", "preview_only")),
-             "expected an unpopulated CORAL observation for this image")
+             "expected an unpopulated camera observation for this image")
     return {k: data[k] for k in _CONTEXT if k in data}
 
 
 def frame_inventory(jpeg, data, receipt):
-    """Project a trusted detector's original-image receipt onto CORAL observe data.
+    """Project a trusted detector's original-image receipt onto camera observe data.
 
     Use as inventory_for_frame(jpeg, data) after obtaining the detector receipt.
     The producer supplies its own call IDs, input JPEG hash, image_size, frames,
@@ -110,13 +110,13 @@ def frame_inventory(jpeg, data, receipt):
     context = _context(jpeg, data, frame)
     size = (640, 480)
     _require(receipt.get("image_size") == list(size)
-             and all(type(v) is int for v in receipt["image_size"]), "wrong CORAL image size")
+             and all(type(v) is int for v in receipt["image_size"]), "wrong camera image size")
     allowed = context.keys() | {"frames", "image_size", "model", "receipt_sha256", "rows"}
     _require(receipt.keys() <= allowed and _matches(receipt, **{
         k: v for k, v in context.items() if k in _LINK or k in receipt}),
         "foreign detector receipt")
     inventory = _inventory(receipt, frame, size, archived=False)
-    inventory.update(context, source_kind="coral")
+    inventory.update(context, source_kind=data["source_kind"])
     for item in inventory["objects"].values():
         item["image_sha256"] = context["image_sha256"]
     return inventory
@@ -139,7 +139,7 @@ def _review(inventory, relations):
 
 
 def cpu_inventory(jpeg, data, model, *, profile=None, relations=None):
-    """Inspect the original CORAL JPEG with the pinned local ONNX weights.
+    """Inspect the original camera JPEG with the pinned local ONNX weights.
 
     A reviewer can cite receipt_sha256 on a second pass. The digest covers
     the pre-review detections and their exact frame, independent of the goal.
@@ -159,7 +159,7 @@ def cpu_inventory(jpeg, data, model, *, profile=None, relations=None):
     receipt = dict(provider="local_cpu", model_sha256=MODEL_SHA, context=context,
                    semantic=result, appearance=cues)
     # Keep the original detector objects separate from subsequent relation updates.
-    inventory = dict(context, source_kind="coral", synthetic=False, archived=False,
+    inventory = dict(context, source_kind=data["source_kind"], synthetic=False, archived=False,
                      inventory_scope="semantic_2d_only", frames=[context["frame_id"]],
                      image_size=[640, 480], objects=deepcopy(result["objects"]),
                      detector_receipt=receipt, receipt_sha256=digest(receipt))

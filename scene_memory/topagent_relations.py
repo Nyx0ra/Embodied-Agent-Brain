@@ -17,6 +17,7 @@ from copy import deepcopy
 import re
 
 from .action_evidence import _id
+from .station_frame import CAMERA_KINDS, camera_linked, camera_source
 from .topagent_scene import _INSIDE, _UNCERTAIN
 from .v6_log import _matches, digest
 
@@ -26,7 +27,7 @@ _FRAME = ("run_id", "task_id", "observation_call_id", "image_sha256", "evidence_
 
 def _check_link(source, review):
     frame = source.get("frame_id")
-    if (source.get("source_kind") not in ("coral", "coral_rgb")
+    if (not camera_linked(source)
             or review.get("source_kind") not in ("rgbd", "visual_review")
             or any(record.get("synthetic") is not False for record in (source, review))
             or not all(_id(source.get(k)) for k in (*_FRAME, "source_id", "camera_session"))
@@ -34,15 +35,15 @@ def _check_link(source, review):
             or ("receipt_sha256" in source and not _matches(
                 review, receipt_sha256=source["receipt_sha256"]))
             or not re.fullmatch("[0-9a-f]{64}", source["image_sha256"])
-            or type(frame) is not int or frame < 0 or source.get("frames", [frame]) != [frame]
-            or source["evidence_ref"] != f"coral:{source['source_id']}:{source['camera_session']}:{frame}"):
-        raise ValueError("Expected independent observations of this CORAL frame")
+            or source.get("frames", [frame]) != [frame]):
+        raise ValueError("Expected independent observations of this camera frame")
     for row in (source, review, *source["objects"].values(),
                 *review.get("support", []), *review.get("layers", []), *review.get("boxes", [])):
         if (any(row.get(k) for k in ("synthetic", "simulated", "archived", "preview_only"))
                 or row.get("source_kind") in ("map", "synthetic", "simulated", "manual_reference")
+                or row.get("source_kind") in CAMERA_KINDS and camera_source(row) != camera_source(source)
                 or any(k in row and not _matches(source, **{k: row[k]}) for k in
-                       (*_FRAME, "scene_version", "camera_session", "frame_id", "source_id"))):
+                       (*_FRAME, "scene_version", "camera_session", "frame_id", "source_id", "web_frame_id"))):
             raise ValueError("Foreign or archived relation evidence")
 
 

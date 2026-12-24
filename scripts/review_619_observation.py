@@ -15,6 +15,7 @@ from scene_memory.topagent_observation_needs import observation_needs
 from scene_memory.topagent_scene import map_source
 from scene_memory.topagent_preflight import inspect_step
 from scene_memory.topagent_relations import review_relations
+from scene_memory.topagent_readonly import validate_saved_capture
 
 
 def _summary(inventory, goal, *, cup_evidence=None):
@@ -135,6 +136,7 @@ def review_folder(folder, receipt=None, *, model=None, profile=None, relations=N
     events = [strict_json(line) for line in
               (folder / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     obs = linked_observation(events, packet, jpeg)
+    validate_saved_capture(folder, packet, jpeg, data=obs["data"])
     evidence = None if relations is None else strict_json(relations)
     if relations is not None and evidence is None:
         raise ValueError("Missing relation evidence")
@@ -225,11 +227,13 @@ def main():
     parser.add_argument("--images", type=Path, help="Original image root for --cpu-history")
     parser.add_argument("--scene-map", type=Path, help="Read-only table attribute comparison with --tables")
     source.add_argument("--cup-trials", type=Path, help="Archived 04 RGB observations.json, with --skills")
+    source.add_argument("--fixed-trial", type=Path, help="Saved 619 DexHand single grasp/place directory")
+    parser.add_argument("--visual-review", type=Path, help="Independent visual record for --fixed-trial")
     source.add_argument("--run", type=Path, help="TopAgent observe-only run directory")
     parser.add_argument("--captures", type=Path, help="Optional RGB-D archive for --tables only")
     detector = parser.add_mutually_exclusive_group()
     detector.add_argument("--receipt", type=Path, help="Single-frame detector output for --run")
-    detector.add_argument("--model", type=Path, help="Pinned local RT-DETRv2 ONNX weights for --run")
+    detector.add_argument("--model", type=Path, help="Pinned local RT-DETRv2 for --run or --fixed-trial")
     parser.add_argument("--profile", type=Path, help="Optional pink appearance profile for --model")
     parser.add_argument("--relations", type=Path, help="Independent review of that exact receipt")
     parser.add_argument("--cup-evidence", type=Path, help="Optional same-frame cup and slot review for --run")
@@ -239,6 +243,13 @@ def main():
     parser.add_argument("--overrides", type=Path, help="Optional goal changes by task.subgoal for --skills")
     parser.add_argument("--output", type=Path, required=True, help="New review file outside the run")
     args = parser.parse_args()
+    if args.visual_review and not args.fixed_trial:
+        parser.error("--visual-review requires --fixed-trial")
+    if args.fixed_trial:
+        allowed = ("fixed_trial", "visual_review", "output", "model", "profile")
+        if (any(v for k, v in vars(args).items() if k not in allowed)
+                or args.fixed_trial.resolve() in args.output.resolve().parents):
+            parser.error("Use --fixed-trial with --output outside the run and optional visual review or CPU model")
     if bool(args.images) != bool(args.cpu_history) or args.scene_map and not args.tables:
         parser.error("Use --images with --cpu-history, --scene-map with --tables")
     if args.cup_evidence and not args.run:
@@ -254,7 +265,15 @@ def main():
         goal = json.loads(args.group.read_text(encoding="utf-8-sig"))
         if not isinstance(goal, dict) or set(goal) != {"nouns", "count", "destination"}:
             parser.error("Group must specify nouns, count and destination")
-    if args.cpu_history:
+    if args.fixed_trial:
+        from scene_memory.fixed_trial import review_fixed_trial
+
+        review = strict_json(args.visual_review.read_bytes()) if args.visual_review else None
+        def detect(jpeg, data):
+            return cpu_inventory(jpeg, data, args.model, profile=args.profile)
+
+        result = review_fixed_trial(args.fixed_trial, review=review, detector=detect if args.model else None)
+    elif args.cpu_history:
         if any((args.skills, args.captures, args.receipt, args.relations, args.model, args.group, args.brain_root)):
             parser.error("Use --cpu-history only with --images and --output")
         result = review_cpu_history(args.cpu_history.read_bytes(), args.images)
@@ -292,7 +311,8 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as output:
         output.write(text + "\n")
-    print(result["mode"], result.get("host", {}).get("status", "archive_only"), args.output)
+    print(result["mode"], result["status"] if args.fixed_trial else
+          result.get("host", {}).get("status", "archive_only"), args.output)
 
 
 if __name__ == "__main__":

@@ -10,11 +10,18 @@ _NOUN = {
     "plastic storage bin": "box", "plastic container": "box", "container": "box",
     "small container": "box",
 }
+_MAP_NOUN = {**_NOUN, "couch": "sofa", "shelf": "rack"}
 _MAP_TERMS = re.compile(
     r"\b(cup|mug|bowl|rack|shelf|box|bin|container|table|desk|mat|rug|carpet|"
     r"sofa|chair|seat|bottle|drawer|carton|trash)\b")
 _INSIDE = re.compile(r"\binside (?:transparent |plastic |open cardboard |cardboard )?(container|box)(?:,|$)")
 _UNCERTAIN = re.compile(r"\b(not|no|possibly|maybe|unclear|uncertain|might|may|outside|without)\b")
+
+
+def map_noun(label):
+    """Canonical search term for a whole primary map label or a map query."""
+    key = label.strip().lower()
+    return _MAP_NOUN.get(key, key)
 
 
 def _inventory(rows, *, graph):
@@ -27,15 +34,19 @@ def _inventory(rows, *, graph):
         label = row["object_tag" if graph else "label"].strip().lower()
         if not label:
             raise ValueError("Empty object label")
-        if graph and not _MAP_TERMS.search(label):
+        noun = map_noun(label) if graph else _NOUN.get(label, label)
+        if graph and not _MAP_TERMS.search(noun):
             continue
         oid = f"o{index}"
-        item = {"id": oid, "noun": _NOUN.get(label, label)}
+        item = {"id": oid, "noun": noun}
         color = row.get("color")
         if isinstance(color, str) and color.strip().lower() not in ("", "unknown", "n/a", "none"):
             item["color"] = color.strip().lower()
         objects[oid] = item
-        fields = ("caption", "review_status", "evidence") if graph else ("on_id", "evidence", "px")
+        # Map boxes and alternative tags are clues for selecting a view. Keep
+        # them separate from a current observation's actionable attributes.
+        fields = (("object_tag", "possible_tags", "bbox_center", "bbox_extent",
+                   "caption", "review_status", "evidence") if graph else ("on_id", "evidence", "px"))
         evidence[oid] = {"label": label, **{k: row[k] for k in fields if k in row}}
     return objects, evidence
 
