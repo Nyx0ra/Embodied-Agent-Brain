@@ -1,12 +1,29 @@
 # 619 五条任务的离线回放
 
+## 共享相机与固定站位回件
+
+[验证流程](scene_memory/fixed_trial.py)每次只处理同一任务的一次抓取、一次放置。保留原始 RGB-D、服务帧号、原始标准输出和独立交还记录，按原始时间判断证据是否属于这次调用。调用编号由宿主记录。控制回执不能单独证明物品已移动。
+
+从仓库根目录运行。第一条只检查导入和图像解码器，其余命令只处理已有的本地文件。将 `run` 替换为实际回件目录，输出放在原件以外的新文件中。
+
+~~~bash
+python -B -m scripts.field619.check_fixed
+python -B -m scripts.review_619_observation --fixed-trial run --output first.json
+python -B -m scripts.review_619_observation --fixed-trial run --visual-review visual.json --output reviewed.json
+~~~
+
+- 宿主通过 `FixedTrial` 记录 `view1`、抓取调用及回执、`view2`、放置调用及回执、交还、`view3`。同帧像素复核使用 [fixed_selection](scene_memory/fixed_pixel.py)。宿主保留实际调用引用和参数。重复、过期、跨相机、串号或缺少独立持物确认时暂停。
+- 首份报告给出 `review_template` 后，将独立核查结果写到单独的 `visual.json`。分别核对抓起、同物、同桌移位、指定落区、稳定和撤手。未知填 `null`。`manual_consistent` 仅表示人工证据一致。检查入口不下发动作，也不放行后续任务。
+- 相机读端需要显式传入共享套接字或 CORAL 地址。不要混用服务和设备帧号。公开版省略了站点地址、控制服务、部署补丁及原始回件。`--status` 仅供已确认兼容的工作站使用，依赖 `~/robot` 下匹配的源码、站点通道约定及本机的 `G1_HANDOFF_SESSION`、`G1_PENDING_FILE`，缺失配置时不能确认控制状态。
+- 可用 [站位复核](scripts/review_619_stations.py) 分别检查地图、导航回执和操作画面。地图先验不能替代实际停稳或动作后的新观察。
+
 ## TopAgent 五链复核
 
 用 [story_registry](scene_memory/topagent_story_host.py) 连接观察、对象绑定、单步检查与效果核验。用 [start_reviewed](scene_memory/topagent_session.py) 保留提交前复核。首次观测、场景变化、证据失效或动作交还后，由宿主重新读取当前建议。未取得独立终态时，动作回执只能用于判断交接进度。
 
 默认使用示例技能名和示例启动路径。现场目录、私有宿主、服务配置、模型响应和现场图像均未随仓库发布。已有对应版本 TopAgent 的开发者可在启动 Python 之前指定本机清单。程序核对五项已发布技能的标识摘要和整数步数。缺项、改名或步数变化会阻止接入。第六项仅为未发布示例。启动路径仍是示例，不能用于下发或证明部署。
 
-先按 [README](README.md) 准备离线依赖。以下 PowerShell 示例假设 TopAgent v1.2.5 独立检出在相邻目录，且已按宿主说明配置固定选择器。保留原有上游依赖路径。
+先按 [README](README.md) 准备离线依赖。以下 PowerShell 示例假设 TopAgent v1.2.10 独立检出在相邻目录，且已按宿主说明配置固定选择器。保留原有上游依赖路径。
 
 ~~~powershell
 $hostRoot = (Resolve-Path ../TopAgent).Path

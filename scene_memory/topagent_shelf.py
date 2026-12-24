@@ -1,4 +1,5 @@
 """Read-only second-shelf preflight for the pink-bowl instruction, not all of 05."""
+from .station_frame import camera_linked
 from .topagent_skills import DOCUMENTED, SHELF
 
 
@@ -92,6 +93,10 @@ def semantic_inventory(jpeg, results, cues=None):
 
 def review_shelf(source, bindings, catalog):
     """Check host results against one inventory. Never infer an empty layer from silence."""
+    if (source.get("source_kind") == "dexhand" or "web_frame_id" in source
+            or str(source.get("evidence_ref")).startswith("dexhand:")):
+        if not camera_linked(source) or source.get("archived") or source.get("preview_only"):
+            raise ValueError("Invalid DexHand observation")
     if (source["source_kind"] in {"map", "synthetic", "simulated", "manual_reference"}
             or source.get("synthetic") or source.get("simulated") or len(source.get("frames", ())) > 1):
         raise ValueError("Expected a single external observation")

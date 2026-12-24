@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 from . import Fact, SceneMemory
-from .preplan_clarification import _observation_targets
+from .observation_request import _observation_targets
 
 
 @dataclass(frozen=True)

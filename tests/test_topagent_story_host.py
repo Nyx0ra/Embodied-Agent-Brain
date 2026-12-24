@@ -120,6 +120,9 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
         turns.append((name, args))
         host.run(1)
         result = next((e["result"] for e in reversed(host.audit) if e["event"] == "tool_result"), {})
+        if protection_override and name == "decompose" and result.get("status") == "refused":
+            assert result["object_id"] == protection_override and result["goal_id"] == "protection"
+            return result
         assert result.get("status") in ("ok", "waiting_approval", "waiting_user", "completed", "paused", "blocked"), (
             index, name, result, host.audit[-3:])
         return result
@@ -322,10 +325,15 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
         if not plan:
             goals = [dict(id="goal", goal="review the current room")]
             if native_cycle and protected:
-                goals.append(dict(id="protection", goal="Leave the original cup untouched", kind="constraint",
-                                  protected_ids=[protected]))
+                constraint = deepcopy(advice["protection_goal"])
+                if protection_override:
+                    constraint["protected_ids"] = [protection_override]
+                else:
+                    assert constraint["protected_ids"] == [protected]
+                goals.append(constraint)
                 plan.append(dict(id="leave-cup", goal="protection", skill=None, null_kind="no_action", args={}))
-            one("decompose", goals=goals)
+            if one("decompose", goals=goals)["status"] == "refused":
+                return None
         sid = "step" + str(len(plan)+1)
         plan.append(dict(id=sid, goal="goal", skill=name, args=deepcopy(args)))
         one("bind_skills", steps=deepcopy(plan))
@@ -421,6 +429,9 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
             advice = review_story(host, number, review_for=review_for, receipt_for=original, stations=stations)
         else:
             advice = one("review_story")["data"]
+            for query in advice.get("protection_lookups", ()):
+                lookup = one("inspect_binding", **query)
+                assert lookup["data"]["selected_object_id"] is None
         trace.append(dict(stage=row["stage"], observation=obs["observation_id"], station=row["station_id"],
                           action=obs["target_call_id"], decision=advice["decision"], reason=advice["reason"],
                           verified_calls=list(host.state["verified_actions"]), next_skill=advice.get("next_skill"),
@@ -630,9 +641,14 @@ def test_native_dexhand_slot_effect_updates_the_next_story_binding(tmp_path, nat
 @pytest.mark.parametrize("number,wrong_id", [("04", "home-table"), ("05", "table-1")])
 def test_native_accepted_protection_must_identify_the_protected_cup(tmp_path, number, wrong_id, native_story_host):
     host, _, calls, _ = drive_story(tmp_path, number, _fixtures(number), protection_override=wrong_id)
-    assert wrong_id in host.state["protections"]["protection"]
     assert not calls and not host.state["verified_actions"]
     assert not any(call["role"] == "action" for call in host.state["calls"].values())
+    if "object_requirements" in host.state:
+        assert not host.state["protections"]
+        rejection = next(e for e in reversed(host.audit) if e["event"] == "protection_refused")
+        assert rejection["object_id"] == wrong_id and rejection["goal_id"] == "protection"
+        return
+    assert wrong_id in host.state["protections"]["protection"]
     block = next(e for e in reversed(host.audit) if e["event"] == "action_blocked")
     assert block["error"] == "host_protected_cup_identity_conflict"
 

@@ -1,10 +1,14 @@
-"""Link initial and post-shelf CORAL frames to TopAgent. No acquisition or dispatch."""
+"""Link initial and post-shelf camera frames to TopAgent. No acquisition or dispatch."""
 from copy import deepcopy
 from hashlib import sha256
+import re
+
+from core.structured_output import strict_json
 
 from .action_evidence import _id
 from .box_capture_link import _CAMERA_KEYS, coral_frame_problem
-from .station_frame import normalize_initial_coral_frame, validate_rgb_image
+from .station_frame import (CAMERA_KINDS, camera_linked, camera_source, normalize_initial_coral_frame,
+                            same_camera_service, validate_rgb_image)
 from .topagent_binding import binding_specs
 from .topagent_preview import shelf_preview
 from .topagent_shelf import QUERIES, appearance_regions, review_shelf, semantic_regions
@@ -14,12 +18,15 @@ from .v6_log import _matches, _require
 def _frame_objects(inventory, data):
     # TopAgent supports label or noun and permits the dictionary key to supply id.
     objects = {}
+    if "source_kind" in inventory:
+        _require(camera_source(inventory) == camera_source(data), "foreign_inventory")
     for row in (inventory, *inventory["objects"].values()):
         _require(not any(row.get(k) for k in ("synthetic", "simulated", "preview_only", "archived"))
                  and row.get("source_kind") not in ("map", "synthetic", "simulated", "manual_reference")
+                 and (row.get("source_kind") not in CAMERA_KINDS or camera_source(row) == camera_source(data))
                  and all(k in data and _matches(row, **{k: data[k]}) for k in
                          ("run_id", "task_id", "observation_call_id", "scene_version", "capture_request_id",
-                          "after_call_id", "map_version", "camera_session", "frame_id",
+                          "after_call_id", "map_version", "camera_session", "frame_id", "source_id", "web_frame_id",
                           "device_timestamp_ms", "evidence_ref", "image_sha256") if k in row), "foreign_inventory")
     for oid, obj in inventory["objects"].items():
         noun = obj.get("noun", obj.get("label"))
@@ -40,7 +47,7 @@ def _initial_data(ctx):
 
 def initial_capture_result(ctx, capture, jpeg, *, inventory=None, appearance_profile=None,
                            semantic_detector=None):
-    """Use V5 capture_frame metadata saved with the current observe context.
+    """Use camera metadata saved with the current observe context.
 
     An optional reference profile provides search windows only when no semantic
     provider has reported. Never merge visual hints into a provider's inventory.
@@ -72,7 +79,8 @@ def _post_capture(ctx, capture, jpeg, inventory=None, appearance_profile=None, s
     previous = next((o for o in reversed(ctx.observations) if o["subject"] == "world"), None)
     _require(previous is not None, "missing_prior_world")
     old = previous["data"]
-    _require(_coral(old) and _matches(old, run_id=ctx.run_id, task_id=ctx.task_id, synthetic=False,
+    _require(_coral(old) and same_camera_service(old, capture, capture=True)
+             and _matches(old, run_id=ctx.run_id, task_id=ctx.task_id, synthetic=False,
                       source_id=capture["serial"], camera_session=capture["session"],
                       map_version=capture.get("map_version"))
              and _id(old.get("map_version"))
@@ -83,17 +91,19 @@ def _post_capture(ctx, capture, jpeg, inventory=None, appearance_profile=None, s
              and all(o["data"].get("image_sha256") != capture["sha256"] for o in ctx.observations),
              "changed_or_reused_camera_evidence")
     data = dict(run_id=ctx.run_id, task_id=ctx.task_id, observation_call_id=ctx.call_id,
-                after_call_id=action_id, scene_version=ctx.scene_version + 1, synthetic=False,
-                source_kind="coral", objects={})
+                after_call_id=action_id, scene_version=ctx.scene_version + 1, synthetic=False, objects={})
     return _capture_result(data, capture, jpeg, inventory, appearance_profile, semantic_detector)
 
 
 def _capture_result(data, capture, jpeg, inventory, appearance_profile, semantic_detector):
     frame = normalize_initial_coral_frame(jpeg, capture)
-    data.update(source_id=capture["serial"], evidence_ref=frame["resource_id"],
+    data.update(source_kind=camera_source(capture, default="coral"),
+                source_id=capture["serial"], evidence_ref=frame["resource_id"],
                 image_sha256=frame["image_sha256"], camera_session=frame["session"],
                 frame_id=frame["frame_id"], device_timestamp_ms=frame["device_timestamp_ms"],
                 exposure_verified=False, post_settled_verified=False)
+    if "web_frame_id" in frame:
+        data["web_frame_id"] = frame["web_frame_id"]
     if "map_version" in capture:
         _require(_id(capture["map_version"]), "invalid_map_version")
         data["map_version"] = capture["map_version"]
@@ -120,6 +130,10 @@ def _capture_result(data, capture, jpeg, inventory, appearance_profile, semantic
 def _check_capture_scope(data, capture, frame):
     _require(_matches(capture, **{k: data[k] for k in ("run_id", "task_id", "observation_call_id")})
              and "capture_request_id" not in data
+             and camera_source(data) == camera_source(capture, default="coral")
+             and ("web_frame_id" not in frame or (camera_linked(data)
+                  and _matches(data, web_frame_id=frame["web_frame_id"],
+                               device_timestamp_ms=frame["device_timestamp_ms"])))
              and _matches(data, source_id=capture["serial"], evidence_ref=frame["resource_id"],
                           image_sha256=frame["image_sha256"])
              and capture.get("after_call_id") == data["after_call_id"]
@@ -127,6 +141,36 @@ def _check_capture_scope(data, capture, frame):
                  ("camera_session", frame["session"]), ("frame_id", frame["frame_id"]),
                  ("device_timestamp_ms", frame["device_timestamp_ms"]), ("map_version", capture.get("map_version")))
                      if key in data), "unlinked_initial_capture")
+
+
+def validate_saved_capture(folder, capture, jpeg, *, data=None):
+    """Check an archived camera packet and paired files before interpreting the image."""
+    frame = normalize_initial_coral_frame(jpeg, capture)
+    if folder is not None and (folder / "camera.json").exists():
+        raw = {k: v for k, v in capture.items() if k not in ("run_id", "task_id", "observation_call_id")}
+        camera = folder / "camera.json"
+        _require(not camera.is_symlink(), "original_camera_metadata_mismatch")
+        original = strict_json(camera.read_bytes())
+        _require(isinstance(original, dict), "original_camera_metadata_mismatch")
+        # Field B/C append both fields in Host.view. Observe-only A does not.
+        if (re.fullmatch(r"view[1-9][0-9]*", folder.name) and "after_call_id" in raw
+                and _id(raw.get("map_version")) and (raw["after_call_id"] is None or _id(raw["after_call_id"]))
+                and not {"after_call_id", "map_version"}.intersection(original)):
+            del raw["after_call_id"], raw["map_version"]
+        _require(original == raw, "original_camera_metadata_mismatch")
+    if "depth_file" in capture:
+        name = capture["depth_file"]
+        _require(folder is not None and camera_source(capture) == "dexhand"
+                 and isinstance(name, str) and re.fullmatch(r"depth-[0-9]{3}\.png", name),
+                 "unexpected_depth_file")
+        depth = folder / name
+        _require(not depth.is_symlink() and depth.is_file()
+                 and depth.stat().st_size == capture["dexhand"]["png"]
+                 and sha256(depth.read_bytes()).hexdigest() == capture["depth_sha256"],
+                 "invalid_paired_depth")
+    if data is not None:
+        _check_capture_scope(data, capture, frame)
+    return frame
 
 
 def initial_coral_result(ctx, request, receipt, jpeg, *, inventory=None):
@@ -192,7 +236,10 @@ def first_observation(events):
     oid, row = result["observations"][0], result["facts"][0]
     data = row["data"]
     _require(oid == scope["task_id"] + ":o0001" and row["subject"] == "world" and not data.get("archived")
-             and not data.get("preview_only") and data.get("source_kind") in ("coral", "coral_rgb")
+             and not data.get("preview_only") and camera_source(data) is not None
+             and (camera_linked(data) or (camera_source(data) == "coral"
+                                          and _id(data.get("capture_request_id"))
+                                          and str(data.get("evidence_ref")).startswith("coral:")))
              and _matches(data, **scope, observation_call_id=cid, after_call_id=None, synthetic=False)
              and not data.get("simulated") and not result["data"].get("synthetic")
              and not result["data"].get("simulated"), "missing_external_coral_inventory")
@@ -205,7 +252,10 @@ def first_observation(events):
 
 def match_frame(data, receipt, jpeg):
     """The camera call ID is independent of the Agent call ID."""
-    _require(_matches(receipt, freshness_evidence_level="coral_advancing_frame",
+    _require(camera_source(data) == camera_source(receipt, default="coral") == "coral"
+             and isinstance(receipt.get("coral"), dict)
+             and camera_source(receipt["coral"], default="coral") == "coral"
+             and _matches(receipt, freshness_evidence_level="coral_advancing_frame",
                       resource_id=data["evidence_ref"], capture_request_id=data.get("capture_request_id"))
              and _id(receipt.get("capture_request_id")) and _id(receipt.get("call_id"))
              and receipt["capture_request_id"] == data["observation_call_id"]
@@ -284,7 +334,7 @@ def check_native_preview(obs, review, preview):
     return True
 
 
-def review_run(events, receipt, jpeg, catalog, field, *, direct_capture=False):
+def review_run(events, receipt, jpeg, catalog, field, *, direct_capture=False, folder=None):
     """Project the specified pink-bowl scenario, never infer the instruction from pixels."""
     obs = first_observation(events)
     data = obs["data"]
@@ -292,8 +342,7 @@ def review_run(events, receipt, jpeg, catalog, field, *, direct_capture=False):
         _require(all(row.get("noun") == "appearance_region" for row in data["objects"].values()),
                  "appearance_is_not_semantic_evidence")
     if direct_capture:
-        frame = normalize_initial_coral_frame(jpeg, receipt)
-        _check_capture_scope(data, receipt, frame)
+        frame = validate_saved_capture(folder, receipt, jpeg, data=data)
     else:
         frame = match_frame(data, receipt, jpeg)
     obs["data"] = data = dict(data, objects=_frame_objects(data, data))

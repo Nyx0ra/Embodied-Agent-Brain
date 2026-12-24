@@ -4,6 +4,7 @@ from dataclasses import replace
 import re
 
 from .action_evidence import _id
+from .station_frame import same_camera_service
 from .topagent_binding import binding_specs
 from .topagent_effect import _coral, shelf_control_returned, shelf_verdict
 from .topagent_memory import review_action
@@ -68,7 +69,7 @@ def _before(ctx, capture, jpeg, *, verified_calls=()):
              and ctx.skill == "observe" and ctx.target is None and _id(ctx.call_id)
              and capture.get("after_call_id") is None, "expected_pre_action_refresh")
     old = previous["data"]
-    _require(_coral(old) and _matches(
+    _require(_coral(old) and same_camera_service(old, capture, capture=True) and _matches(
         old, run_id=ctx.run_id, task_id=ctx.task_id, source_id=capture["serial"],
         camera_session=capture["session"], map_version=capture.get("map_version"),
         scene_version=ctx.scene_version, synthetic=False)
@@ -78,7 +79,7 @@ def _before(ctx, capture, jpeg, *, verified_calls=()):
                 for o in ctx.observations), "foreign_or_reused_refresh")
     data = dict(run_id=ctx.run_id, task_id=ctx.task_id, observation_call_id=ctx.call_id,
                 after_call_id=None, scene_version=ctx.scene_version + 1, synthetic=False,
-                source_kind="coral", objects={})
+                objects={})
     return _capture_result(data, capture, jpeg, None, None, None)
 
 

@@ -5,7 +5,7 @@ from dataclasses import replace
 from .topagent_binding import binding_specs
 from .topagent_cycle import attach_native_returns
 from .topagent_handoff import _latest
-from .topagent_protection import validate_story_protection
+from .topagent_protection import cup_constraint, pending_protection_queries, validate_story_protection
 from .topagent_steps import _check_return_provider, _recorded, _scope_matches, observation_handlers, reviewed_registry
 from .topagent_story import _UNUSABLE, _evaluate, _rules
 from .v6_log import _matches, _require, digest
@@ -136,6 +136,13 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
 
     def review(_, ctx):
         report = evaluate(ctx)
+        session = session_for()
+        if constraint := cup_constraint(report, session.state):
+            report["protection_goal"] = constraint
+        if number in ("04", "05") and session.state.get("object_requirements"):
+            queries = pending_protection_queries(session.view()["object_checks"])
+            if queries:
+                report["protection_lookups"] = queries
         ctx.emit("story_recommendation", signature=_signature(report), decision=report["decision"],
                  sources=report.get("sources", {}),
                  confirmed=report["confirmed"], observation_id=report.get("observation_id"),

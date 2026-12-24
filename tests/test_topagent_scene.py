@@ -1,7 +1,7 @@
 """Historical map / per-receipt VLM / fixed RGB must stay independent."""
 import pytest
 
-from scene_memory.topagent_scene import cup_sources, map_source, table_source
+from scene_memory.topagent_scene import cup_sources, map_noun, map_source, table_source
 
 
 def test_map_retains_partial_objects_without_inventing_attributes():
@@ -18,8 +18,37 @@ def test_map_retains_partial_objects_without_inventing_attributes():
     assert source["objects"]["o3"] == {"id": "o3", "noun": "box"}
 
 
+def test_map_aliases_only_match_primary_whole_labels_and_retain_raw_evidence():
+    rows = [
+        dict(id=16, object_tag="Couch", caption="White couch"),
+        dict(id=71, object_tag="shelf", possible_tags=["shelf", "cart"],
+             bbox_center=[1, 2, 0.5], bbox_extent=[0.6, 0.3, 1], free=True),
+        dict(id=73, object_tag="rack", caption="Free on the second level"),
+        dict(id=81, object_tag="corner of a shelf"),
+        dict(id=89, object_tag="monitor", possible_tags=["monitor", "dish rack"]),
+    ]
+    source = map_source(rows, "d3")
+    assert source["source_kind"] == "map"
+    assert source["objects"]["o16"] == {"id": "o16", "noun": "sofa"}
+    assert source["evidence"]["o16"]["object_tag"] == "Couch"
+    assert map_noun(" Couch ") == map_noun("sofa")
+    assert [k for k, item in source["objects"].items() if item["noun"] == map_noun("shelf")] == [
+        "o71", "o73"]
+    assert source["objects"]["o71"] == {"id": "o71", "noun": "rack"}
+    assert source["evidence"]["o71"]["label"] == "shelf"
+    assert source["evidence"]["o71"]["bbox_center"] == [1, 2, 0.5]
+    assert source["evidence"]["o71"]["bbox_extent"] == [0.6, 0.3, 1]
+    assert source["objects"]["o81"]["noun"] != "rack"
+    assert "o89" not in source["objects"]
+
+
 def record(*rows):
     return dict(rows=list(rows), frames=[11], model="archived", receipt_sha256="receipt")
+
+
+def test_map_only_aliases_do_not_relabel_independent_observations():
+    source = table_source("v", record(dict(id=1, label="shelf")))
+    assert source["objects"]["o1"]["noun"] == "shelf"
 
 
 def test_keep_each_receipt_isolated_and_exclude_reference_labels():
