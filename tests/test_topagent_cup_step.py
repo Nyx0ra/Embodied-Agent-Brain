@@ -47,6 +47,7 @@ def cup_preflight(color="white"):
     evidence.update(step_id="s", src=0, dst=1, reference_slots=[protected, None, color],
                     same_surface=True, axis_verified=True, destination_free=True, path_clear=True,
                     offset_m=-.12, axis_in_plan=[0, 1, 0], other_table_unchanged=True,
+                    slot_axis_m=[.12, 0., -.12], axis_frame_id="base", measurement_ref="slot-read",
                     empty=True, interior_visible=True, stable=True, hands_free=True)
     bind = dict(skill="bind_object", call_id="bind", status="ok", scene_version=2, args=dict(target_label="cup"))
     result = dict(selected_object_id=args["cup_id"], status="ready", needs_followup=False, observation_id="scene2")
@@ -109,9 +110,55 @@ def test_pre_action_needs_structured_two_cup_baseline(change):
     assert review_cup_move(*preflight)["decision"] != "review_plan"
 
 
+@pytest.mark.parametrize("key", ["empty", "interior_visible"])
+def test_current_target_can_contradict_its_independent_empty_cup_summary(key):
+    preflight = cup_preflight()
+    objects = preflight[0].state["observations"][0]["data"]["objects"]
+    objects["blue-2"][key] = False  # The protected cup is not being picked.
+    assert review_cup_move(*preflight)["decision"] == "review_plan"
+    objects["white-2"][key] = False
+    assert review_cup_move(*preflight)["decision"] != "review_plan"
+    objects["white-2"][key] = True
+    preflight[-1]["slot_objects"][0][key] = False
+    assert review_cup_move(*preflight)["decision"] != "review_plan"
+
+
+def test_current_destination_cup_cannot_be_tipped_under_a_positive_summary():
+    case = cup_case()
+    case["ctx"].observations[-1]["data"]["objects"]["white-3"]["upright"] = False
+    assert cup_verdict(**case) == dict(status="ok", conclusion="failure", evidence=["scene3"],
+                                      reason="cup_terminal_conditions_failed")
+
+
+def test_reviewed_offset_must_agree_with_the_signed_final_displacement():
+    case = cup_case()
+    case["review"]["final_plan_offset_m"] = -.12
+    assert cup_verdict(**case)["conclusion"] == "success"
+    case["review"]["final_plan_offset_m"] = .12
+    assert cup_verdict(**case)["conclusion"] == "uncertain"
+
+
+@pytest.mark.parametrize("field", ["raw", "raw_plan"])
+def test_rehashed_estimated_attempt_or_wrong_attempt_plan_is_not_a_measured_return(field):
+    case = cup_case()
+    record = json.loads(case[field])
+    if field == "raw":
+        record["attempts"][-1]["estimated_depth"] = True
+    else:
+        record["attempt"] = 99
+    case[field] = json.dumps(record).encode()
+    checksum = sha256(case[field]).hexdigest()
+    if field == "raw":
+        case["receipt"]["result"]["data"]["result_sha256"] = checksum
+    else:
+        case["receipt"]["result"]["data"]["plan_sha256"] = case["review"]["plan_sha256"] = checksum
+    assert cup_verdict(**case)["conclusion"] == "uncertain"
+
+
 def test_proposal_pins_baseline_and_uses_measured_direction():
     preflight = cup_preflight()
     preflight[-1]["offset_m"] = .12
+    preflight[-1]["slot_axis_m"] = [-.12, 0., .12]
     proposal = review_cup_move(*preflight)
     assert proposal["place"] == "left"
     preflight[-1]["slot_objects"][2]["instance_id"] = "other"
@@ -220,6 +267,26 @@ def test_plan_can_match_its_own_shift_but_disagree_with_independent_axis():
     case["receipt"]["result"]["data"]["plan_sha256"] = checksum
     case["review"]["plan_sha256"] = checksum
     assert cup_verdict(**case)["reason"] == "final_plan_axis_disagrees"
+
+
+def test_estimated_or_misregistered_plan_does_not_become_a_metric_return_by_hashing_it():
+    case = cup_case()
+    for bad in (dict(estimated_depth=True), dict(estimated_object=True), dict(axis_frame_id="screen"), dict(unit="cm")):
+        plan = dict(json.loads(cup_case()["raw_plan"]), **bad)
+        case["raw_plan"] = json.dumps(plan).encode()
+        checksum = sha256(case["raw_plan"]).hexdigest()
+        case["receipt"]["result"]["data"]["plan_sha256"] = checksum
+        case["review"]["plan_sha256"] = checksum
+        assert cup_verdict(**case)["conclusion"] == "uncertain"
+
+
+def test_one_nanosecond_overlap_prevents_claiming_ordered_control_and_exposure():
+    case = cup_case()
+    case["ctx"].observations[0]["data"]["exposure_error_ns"] = 10_000_000
+    assert cup_verdict(**case)["reason"] == "matching_pre_action_exposure_required"
+    case = cup_case()
+    case["ctx"].observations[1]["data"]["exposure_error_ns"] = 50_000_000
+    assert cup_verdict(**case)["reason"] == "post_settle_exposure_required"
 
 
 def test_local_table_id_may_change_but_physical_table_must_not():

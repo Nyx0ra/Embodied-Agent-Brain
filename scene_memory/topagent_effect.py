@@ -44,7 +44,7 @@ def shelf_control_returned(ctx, receipt):
 
 def _coral(data):
     """Legacy predicate shared by the shelf, cup and story evaluators."""
-    return (_external(data) and camera_linked(data)
+    return (_external(data) and camera_linked(data) and not data.get("before_control_return")
             and _id(data.get("source_id")) and _id(data.get("camera_session"))
             and _time(data.get("device_timestamp_ms"))
             and isinstance(data.get("image_sha256"), str)
@@ -106,7 +106,8 @@ def _linked_independent_review(ctx, obs, effect, raw):
     args, data = ctx.target["args"], obs["data"]
     # Only shared identities are supported. No inference between unrelated namespaces.
     ids = dict(execution_call_id=ctx.target["call_id"], item_id=args["bowl_id"], zone_id=args["rack_id"])
-    if (not all(_external(r) for r in (review, scope, view))
+    if (not all(_external(r) and r.get("source_kind") != "executor"
+                and r.get("independent_of_executor", True) is True for r in (review, scope, view, *rows))
             or not _matches(scope, session_id=ctx.run_id, task_id=ctx.task_id, **ids)
             or not _matches(payload, scene_version=scope["scene_version"], **ids)
             or not _matches(view, level=2, zone_id=ids["zone_id"], scene_version=scope["scene_version"])

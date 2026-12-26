@@ -95,9 +95,15 @@ def test_bridge_on_dedicated_stdout_and_return_are_read_only(logs, monkeypatch):
     assert other.read_bytes() == GOOD * 2
 
 
-@pytest.mark.parametrize("extra", [b"", "保持 bad feedback\n".encode()])
-def test_native_stdout_allows_no_unaccounted_output(logs, snapshot, extra):
+@pytest.mark.parametrize("extra, elapsed_ns", [
+    (b"", 2_000_000), ("保持 bad feedback\n".encode(), 2_000_000), (b"", 0),
+])
+def test_native_stdout_allows_no_unaccounted_output(logs, snapshot, monkeypatch, extra, elapsed_ns):
     root, log, _ = logs
+    # append() timestamps the new bytes at start + 1 ms. On Windows two
+    # wall-clock reads can share a tick even after the file has advanced.
+    stamps = iter((NS, NS + elapsed_ns))
+    monkeypatch.setattr(native, "time", SimpleNamespace(time_ns=lambda: next(stamps)))
     case = _return(snapshot)
     window = begin_bridge(root, case["request"])
     append(log, window, extra + GOOD)
@@ -105,8 +111,9 @@ def test_native_stdout_allows_no_unaccounted_output(logs, snapshot, extra):
     assert release["lines"] == [native.ZERO, native.EXIT]
     snapshot["observed_unix_ns"] = release["end_ns"] + 30_000_000
     result = review_bridge_return(**dict(case, window=window, release=release))
-    if extra:
+    if extra or elapsed_ns == 0:
         _paused(result)
+        assert result["reason"] == "bridge_release_unconfirmed"
     else:
         assert result["control_returned"] is True
 
@@ -197,6 +204,82 @@ def test_exit_must_be_same_dead_window(arm_pane, changes):
     data.dead()
     data.row.update(changes)
     assert finish_bridge(root, req, window).get("reason") and data.capture_count == 1
+
+
+@pytest.fixture
+def retained_child(arm_pane):
+    root, data = arm_pane
+    req = _request("place")
+    window = begin_bridge(root, req)
+    data.dead()
+    data.row.update(rc="")
+    proc = bridge.Path("/proc") / str(window["pid"])
+    proc.mkdir()
+    fields = ["Z", data.row["server"]] + ["0"] * 48
+    fields[19] = str(window["process_ticks"])
+    path = proc / "stat"
+
+    def write():
+        path.write_text("91 (app ) name) " + " ".join(fields), encoding="ascii")
+
+    write()
+    return root, req, window, data, fields, write
+
+
+@pytest.mark.parametrize("rc", ["", "0"])
+def test_clean_zombie_needs_same_pane_and_kernel_status(retained_child, snapshot, rc):
+    root, req, window, data, _, _ = retained_child
+    data.row.update(rc=rc)
+    release = finish_bridge(root, req, window)
+    assert release["exit_source"] == "proc_zombie" and release["pane_dead_status"] == rc
+    assert release["lines"] == [native.ZERO, native.EXIT]
+    assert not release.get("execution_authorized")
+    case = dict(_return(snapshot), window=window, release=release)
+    snapshot["observed_unix_ns"] = release["end_ns"] + 30_000_000
+    report = review_bridge_return(**case)
+    assert report["status"] == "returned"
+    _closed(report)
+    for source, status in (("tmux", ""), ("proc_zombie", "1"), (None, rc)):
+        conflict = dict(release, exit_source=source, pane_dead_status=status)
+        _paused(review_bridge_return(**dict(case, release=conflict)))
+    snapshot["channels"]["arm"] = "exclusive"
+    _paused(review_bridge_return(**case))
+
+
+@pytest.mark.parametrize("index, value", [(0, "S"), (0, "R"), (0, "X"), (1, "7"),
+                                          (19, "778"), (49, "9"), (49, "256"), (49, "")])
+def test_tmux_zero_cannot_mask_live_reused_or_failed_child(retained_child, index, value):
+    root, req, window, data, fields, write = retained_child
+    fields[index] = value
+    write()
+    for rc in ("", "0"):
+        data.row.update(rc=rc)
+        assert finish_bridge(root, req, window).get("reason") and data.capture_count == 1
+
+
+@pytest.mark.parametrize("change", ["exit_status", "history", "no_zero", "socket", "reused_pid"])
+def test_zombie_alone_never_confirms_release(retained_child, change, monkeypatch):
+    root, req, window, data, fields, write = retained_child
+    if change == "exit_status":
+        data.row.update(rc="1")
+    elif change == "history":
+        data.lines[0] = b"changed"
+    elif change == "no_zero":
+        data.lines[-2] = native.ERRORS[0].encode()
+    else:
+        capture = bridge._capture
+
+        def mutate(*args, **kw):
+            lines = capture(*args, **kw)
+            if change == "socket":
+                (root / ".arm.sock").touch()
+            else:
+                fields[19] = "779"
+                write()
+            return lines
+
+        monkeypatch.setattr(bridge, "_capture", mutate)
+    assert finish_bridge(root, req, window).get("reason")
 
 
 @pytest.mark.parametrize("delta", [

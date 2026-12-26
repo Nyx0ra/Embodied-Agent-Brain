@@ -1,5 +1,22 @@
 # 619 五条任务的离线回放
 
+## 五链会话与中断恢复
+
+[connect_story](scene_memory/topagent_integration.py) 在已有 TopAgent 宿主中装配单次会话。新建时由宿主提供任务号、故事编号、客户端、限额、原生注册表工厂和本次允许的动作名。恢复时传入同一任务的 `checkpoint`，重建注册表并重新观察。原回执未知时只查询原调用，不能重发。
+
+[StoryEvidence](scene_memory/topagent_evidence.py) 将同次的相机帧、对象清单、独立复核和回执关联起来。每次运行使用独立、私有的证据目录。重开时沿用原目录，通过 `evidence.deliver(session, reply)` 交回原始回执。用 `story_progress(session)` 区分已验证的步骤、待核对的尝试、下一项缺件和剩余预算。进度查询不授权执行。
+
+以下命令使用[合成口令和封闭传输](scripts/review_619_stories.py)，不需要现场归档。宿主相关用例需要先按下文“TopAgent 五链复核”设置配套宿主、固定选择器和技能清单。缺少这些依赖时请核查跳过原因。
+
+~~~powershell
+python -B scripts/run_fast_tests.py -rs tests/test_topagent_story_host.py tests/test_topagent_evidence.py tests/test_topagent_integration.py
+python -B scripts/run_fast_tests.py -rs tests/test_posnav_review.py tests/test_fixed_transfer.py tests/test_topagent_fixed.py tests/test_topagent_slot_pixel.py
+~~~
+
+- 五条脚本分别检查布置、换位、清台、寻杯与复位。受控处理器可以复核顺序和中断恢复。原生处理器在缺少技能、证据或授权时应当停下。两类结果都不能证明实际抓放成功。
+- [导航回执](scene_memory/posnav_review.py) 需要同次站位、停稳、交还和新曝光证据。控制命令结束不能单独证明到达。可用 [review_navigation_archive](scripts/review_619_stations.py) 读取自备的 `scene.zip`、`619_go2base.npz`、`controller.log`，用 [review_shelf_archive](scene_memory/field_shared_shelf.py) 比较自备的 `station.json`、`station_sources.json`。历史比较不证明当前部署状态。
+- [固定站位适配器](scene_memory/topagent_fixed.py) 将一次原生审批与[一次抓取和一次放置](scene_memory/fixed_transfer.py)关联。操作前各自复核像素，交还后用第三帧复核结果。中断后 `inspect_fixed_host` 只读原件。[槽位复核](scene_memory/topagent_slot_pixel.py) 将三个槽位与原图关联，像素吻合仍需独立的实际终态证据。
+
 ## 共享相机与固定站位回件
 
 [验证流程](scene_memory/fixed_trial.py)每次只处理同一任务的一次抓取、一次放置。保留原始 RGB-D、服务帧号、原始标准输出和独立交还记录，按原始时间判断证据是否属于这次调用。调用编号由宿主记录。控制回执不能单独证明物品已移动。
@@ -23,7 +40,7 @@ python -B -m scripts.review_619_observation --fixed-trial run --visual-review vi
 
 默认使用示例技能名和示例启动路径。现场目录、私有宿主、服务配置、模型响应和现场图像均未随仓库发布。已有对应版本 TopAgent 的开发者可在启动 Python 之前指定本机清单。程序核对五项已发布技能的标识摘要和整数步数。缺项、改名或步数变化会阻止接入。第六项仅为未发布示例。启动路径仍是示例，不能用于下发或证明部署。
 
-先按 [README](README.md) 准备离线依赖。以下 PowerShell 示例假设 TopAgent v1.2.10 独立检出在相邻目录，且已按宿主说明配置固定选择器。保留原有上游依赖路径。
+先按 [README](README.md) 准备离线依赖。以下 PowerShell 示例假设 TopAgent v1.2.10 及其共享 RGB-D 适配版本独立检出在相邻目录，且已按宿主说明配置固定选择器。保留原有上游依赖路径。
 
 ~~~powershell
 $hostRoot = (Resolve-Path ../TopAgent).Path

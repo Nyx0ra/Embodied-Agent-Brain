@@ -6,15 +6,18 @@ operating range. A positive view still requires the host's normal skill checks.
 """
 from .action_evidence import _id
 from .desk_placement import _margin, _number, _vector
+from .station_frame import same_camera_service
 from .topagent_effect import _coral, _external
 from .topagent_memory import reviewed_identity
 from .topagent_observation_needs import _candidate, _input_issue, _project, _sha, observation_needs
 from .topagent_skills import SHELF
-from .v6_log import _matches
+from .v6_log import _matches, digest
 
 
 _LINK = ("run_id", "task_id", "observation_call_id", "image_sha256")
-_OPTIONAL_LINK = ("evidence_ref", "camera_session", "source_id", "frame_id", "scene_version", "web_frame_id")
+_OPTIONAL_LINK = ("evidence_ref", "camera_session", "source_id", "frame_id", "scene_version", "web_frame_id",
+                  "map_version", "clock_id", "exposure_ns", "after_call_id", "timestamp_source",
+                  "device_timestamp_ms", "exposure_error_ns")
 _PROFILE = {"skill", "target_label", "source_id", "profile_ref", "calibration_ref",
             "image_size", "center_xyxy_px", "depth_range_m", "measurement"}
 
@@ -31,8 +34,8 @@ def _view(data, query, result):
     uid = query.get("instance_id")
     candidates = {}
     for oid, obj in data["objects"].items():
-        if (not _consistent(data, obj) or any(type(obj[k]) is not bool for k in ("visible", "occluded")
-                                             if k in obj)):
+        if (not _external(obj) or not _consistent(data, obj)
+                or any(type(obj[k]) is not bool for k in ("visible", "occluded") if k in obj)):
             return "invalid_object_evidence"
         if obj["noun"] != noun:
             continue
@@ -64,7 +67,7 @@ def _view(data, query, result):
         if not original or not _matches(obj, **original) or original.get("color") != obj.get("color"):
             return "invalid_detector_candidate"
     result.update(target_id=oid, target_source=sighting["source"], visible=True)
-    if data["relation_review"]["placement"].get(oid) == "conflict":
+    if obj.get("placement_status") == "conflict" or data["relation_review"]["placement"].get(oid) == "conflict":
         return "placement_conflict"
     if obj.get("inside") or obj.get("held_by"):
         return "target_not_available"
@@ -99,7 +102,8 @@ def _within(profile, data, result):
     if (not _sha(link["receipt_sha256"]) or not _external(reading)
             or not _matches(reading, **link, source_kind="rgbd", synthetic=False,
                             calibration_ref=profile["calibration_ref"], object_id=result["target_id"])
-            or not _consistent(data, reading) or reading.get("depth_unit", "m") != "m"
+            or not _consistent(data, reading) or reading.get("estimated_depth", False) is not False
+            or reading.get("estimated_object", False) is not False or reading.get("depth_unit", "m") != "m"
             or reading.get("unit", "m") != "m" or reading.get("pixel_unit", "px") != "px"
             or not _id(reading.get("measurement_ref"))
             or not all(_number(reading.get(k)) and reading[k] >= 0
@@ -134,6 +138,105 @@ def review_operation_view(inventory, *, skill, target, navigation=None, envelope
     Measurement binds the camera and detector receipts to one object and gives
     depth_m, depth_error_m and center_error_px. There are no default tolerances.
     """
+    return _review(inventory, skill, target, navigation, envelope, attempts, budget)
+
+
+def review_arrived_view(inventory, *, skill, object_id, arrival, envelope, attempts=0, budget=1):
+    """Assess a bound target on the original arrival view or a later same-stance view.
+
+    The host supplies the original, controller-linked review_posnav result and
+    invalidates it on any movement or intervention. Later frames keep their
+    own observation and action IDs. The host checks any intervening action
+    handoff and the task's identity bindings before requesting a review.
+    """
+    return _bound_view(inventory, skill, object_id, arrival, envelope, attempts, budget, "arrived")
+
+
+def review_stationary_view(inventory, *, skill, object_id, envelope, attempts=0, budget=1):
+    """Check only the current operating range at a fixed opening station, without navigation."""
+    return _bound_view(inventory, skill, object_id, None, envelope, attempts, budget, "stationary")
+
+
+def _bound_view(data, skill, oid, arrival, envelope, attempts, budget, mode):
+    objects = data.get("objects") if isinstance(data, dict) else None
+    item = objects.get(oid) if isinstance(objects, dict) and _id(oid) else None
+    query = dict(target_label="unresolved_target")
+    if isinstance(item, dict) and _id(item.get("noun")):
+        query["target_label"] = item["noun"]
+        if _id(item.get("color")) and item["color"] != "unknown":
+            query["attributes"] = dict(color=item["color"])
+        if reviewed_identity(data, dict(item, object_id=oid)):
+            query["instance_id"] = item["instance_id"]
+    return _review(data, skill, query, arrival, envelope, attempts, budget, mode=mode, oid=oid)
+
+
+def _current_frame(data):
+    error = data.get("exposure_error_ns", 0)
+    return (_matches(data, timestamp_source="exposure", synthetic=False)
+            and all(_id(data.get(k)) for k in ("robot_station", "clock_id", "map_version"))
+            and type(data.get("exposure_ns")) is int and type(error) is int and 0 <= error <= data["exposure_ns"]
+            and "after_call_id" in data and data["after_call_id"] != data["observation_call_id"]
+            and (data["after_call_id"] is None or _id(data["after_call_id"])))
+
+
+def _arrival_problem(data, arrival):
+    """Validate the original anchor. Do not copy its success onto another exposure."""
+    if (not _matches(arrival, controller_verified=True, fresh_frame=True, sent=False,
+                     execution_authorized=False, physical_result_verified=False)
+            or not all(_id(arrival.get(k)) for k in ("station_id", "controller_session",
+                                                       "nav_evidence_ref", "stop_ref"))
+            or not all(type(arrival.get(k)) is int for k in ("accepted_ns", "exposure_ns", "scene_version"))
+            or type(arrival.get("exposure_error_ns", 0)) is not int
+            or not 0 <= arrival.get("exposure_error_ns", 0) < arrival["exposure_ns"] - arrival["accepted_ns"]):
+        return "controller_linked_arrival_required"
+    if (not _matches(data, robot_station=arrival["station_id"], **{k: arrival[k] for k in (
+            "run_id", "task_id", "map_version", "clock_id", "source_kind", "source_id", "camera_session")})
+            or arrival.get("robot_station") != arrival["station_id"]
+            or data["observation_call_id"] == arrival["request_id"]):
+        return "arrival_station_or_camera_changed"
+    if data["observation_call_id"] == arrival["observation_call_id"]:
+        if (not _consistent(data, arrival)
+                or not _matches(data, device_timestamp_ms=arrival["device_timestamp_ms"])
+                or any(data.get(k) != arrival.get(k) for k in ("pose_id", "receipt_sha256", "exposure_error_ns"))
+                or digest(data["objects"]) != arrival.get("frame_objects_sha256")):
+            return "arrival_frame_changed"
+        return None
+    if not _id(arrival.get("pose_id")) or data.get("pose_id") != arrival["pose_id"]:
+        return "same_station_base_pose_required"
+    if (not same_camera_service(arrival, data)
+            or not all(data[k] > arrival[k] for k in ("scene_version", "frame_id", "device_timestamp_ms"))
+            or data["exposure_ns"] - data.get("exposure_error_ns", 0) <= (
+                arrival["exposure_ns"] + arrival.get("exposure_error_ns", 0))
+            or any(data[k] == arrival[k] for k in ("image_sha256", "evidence_ref"))
+            or data["after_call_id"] == arrival["request_id"]):
+        return "fresh_same_station_exposure_required"
+    return None
+
+
+def _arrival_target(data, arrival, oid, target):
+    if data["observation_call_id"] == arrival["observation_call_id"]:
+        return None
+    uid = target.get("instance_id")
+    if not uid:
+        return "unverified_instance"
+    # A new local object ID is fine. A previously observed instance cannot
+    # switch noun or colour, and a reused local ID cannot stand for a replacement.
+    color = target.get("attributes", {}).get("color")
+    peers = []
+    for key, role in arrival["observed_roles"].items():
+        if role["noun"] == target["target_label"] and role.get("color") in (None, "unknown", color):
+            peers.append(role.get("instance_id"))
+        if key != oid and role.get("instance_id") != uid:
+            continue
+        if (role.get("instance_id", uid) != uid or role["noun"] != target["target_label"]
+                or role.get("color") not in (None, "unknown", color)):
+            return "arrival_target_identity_conflict"
+    if peers and None not in peers and uid not in peers:
+        return "arrival_target_identity_conflict"
+    return None
+
+
+def _review(inventory, skill, target, navigation, envelope, attempts, budget, *, mode="linked", oid=None):
     if (not _id(skill) or not isinstance(target, dict) or not _id(target.get("target_label"))
             or not target.keys() <= {"target_label", "attributes", "instance_id"}
             or "instance_id" in target and not _id(target["instance_id"])
@@ -155,7 +258,7 @@ def review_operation_view(inventory, *, skill, target, navigation=None, envelope
 
     # Keep visual diagnostics even when the frame predates the stop or no
     # navigation took place (e.g. the independent read-only B trial).
-    rack = inventory if isinstance(inventory, dict) and "inventory" in inventory else None
+    rack = inventory if mode == "linked" and isinstance(inventory, dict) and "inventory" in inventory else None
     data = rack["inventory"] if rack else inventory
     issue = "missing_camera_frame"
     if isinstance(data, dict):
@@ -169,22 +272,41 @@ def review_operation_view(inventory, *, skill, target, navigation=None, envelope
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             issue = "invalid_camera_evidence"
     report["visual_reason"] = issue
-    if (not _external(navigation) or not _id(navigation.get("request_id"))
-            or navigation.get("execution_authorized") is not False):
-        return finish("paused", "navigation_review_required")
-    report["request_id"] = navigation["request_id"]
-    for key in ("arrival_verified", "stop_verified", "control_returned"):
-        if navigation.get(key) is not True:
-            return finish("paused", key + "_required")
-    if navigation.get("status") != "confirmed":
-        return finish("paused", "navigation_unconfirmed")
+    if mode != "stationary":
+        if (not _external(navigation) or not _id(navigation.get("request_id"))
+                or navigation.get("execution_authorized") is not False):
+            return finish("paused", "navigation_review_required")
+        report["request_id"] = navigation["request_id"]
+        for key in ("arrival_verified", "stop_verified", "control_returned"):
+            if navigation.get(key) is not True:
+                return finish("paused", key + "_required")
+        if navigation.get("status") != "confirmed":
+            return finish("paused", "navigation_unconfirmed")
     if "image_sha256" not in report:
         return finish("needs_observation", issue, "request_fresh_frame")
-    if (not _matches(navigation, **{k: report[k] for k in _LINK}) or not _consistent(data, navigation)
-            or data.get("after_call_id") not in (None, navigation["request_id"])):
-        return finish("paused", "navigation_frame_mismatch")
-    if navigation.get("fresh_frame") is not True:
-        return finish("needs_observation", "post_stop_exposure_unverified", "request_fresh_frame")
+    if mode == "linked":
+        if (not _matches(navigation, **{k: report[k] for k in _LINK}) or not _consistent(data, navigation)
+                or navigation["request_id"] == data["observation_call_id"]
+                or ("after_call_id" not in navigation
+                    and data.get("after_call_id") not in (None, navigation["request_id"]))):
+            return finish("paused", "navigation_frame_mismatch")
+        if navigation.get("fresh_frame") is not True:
+            return finish("needs_observation", "post_stop_exposure_unverified", "request_fresh_frame")
+    else:
+        if not _current_frame(data):
+            return finish("needs_observation", "current_station_exposure_required", "request_fresh_frame")
+        report.update(station_id=data["robot_station"], frame_id=data["frame_id"],
+                      scene_version=data["scene_version"], exposure_ns=data["exposure_ns"])
+        if mode == "arrived":
+            try:
+                problem = _arrival_problem(data, navigation)
+                if problem:
+                    return finish("paused", problem)
+                report["arrival_observation_call_id"] = navigation["observation_call_id"]
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                return finish("paused", "invalid_arrival_anchor")
+        if not _id(oid) or oid not in data["objects"]:
+            return finish("needs_observation", "bound_target_not_observed", "review_target")
     if issue in ("placement_conflict", "target_not_available"):
         return finish("paused", issue)
     if issue != "frame_local_candidate":
@@ -193,6 +315,17 @@ def review_operation_view(inventory, *, skill, target, navigation=None, envelope
         if issue in ("detector_category_unsupported", "detector_does_not_list_colored_cup_instances"):
             return finish("needs_observation", issue, "change_recognition_source")
         return finish("needs_observation", issue, "review_target")
+    if mode != "linked" and report["target_id"] != oid:
+        return finish("paused", "current_target_binding_conflict")
+    if mode == "arrived":
+        try:
+            problem = _arrival_target(data, navigation, oid, target)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return finish("paused", "invalid_arrival_anchor")
+        if problem == "unverified_instance":
+            return finish("needs_observation", problem, "review_target")
+        if problem:
+            return finish("paused", problem)
     if skill in (SHELF, "shelve_bowl"):
         # Recompute the task facts from the inventory. Ignore any attached
         # summary that claims vacancy or support without linked evidence.

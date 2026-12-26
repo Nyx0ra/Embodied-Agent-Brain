@@ -14,7 +14,7 @@ from scene_memory.fixed_pixel import fixed_selection
 from scripts.field619 import check_fixed
 from scripts.review_619_observation import main
 from test_dexhand_camera import fake, _wire
-from test_fixed_bridge import CLOCK, _operator, _request, _return, _start
+from test_fixed_bridge import CLOCK, _operator, _request, _return, _start, _window
 from test_fixed_observation import _BASE, _packet
 from test_g1config_status import snapshot
 
@@ -28,7 +28,7 @@ def _wire_depth(i):
 
 
 @pytest.fixture
-def recorder(tmp_path, fake, monkeypatch, snapshot):
+def recorder(tmp_path, fake, monkeypatch, snapshot, request):
     path = tmp_path / "fixed"
     camera = FieldCamera(path, "C", socket_path="/offline/.camera.sock")
     fake.responses = [_wire_depth(i) for i in (3, 4, 13, 14, 33, 34)]
@@ -60,11 +60,12 @@ def recorder(tmp_path, fake, monkeypatch, snapshot):
     monkeypatch.setattr(trial, "begin_bridge", begin)
     monkeypatch.setattr(trial, "finish_bridge", finish)
     rec = trial.FixedTrial(path, run_id="r", task_id="fixed", operator="operator-a", hand="right",
-                           clock_id=CLOCK, camera=camera, snapshot=sample, dex_root=tmp_path)
+                           clock_id=CLOCK, camera=camera, snapshot=sample, dex_root=tmp_path,
+                           live=getattr(request, "param", False))
     return rec, fake
 
 
-def _action(recorder, action, *, change=None, change_args=None):
+def _action(recorder, action, *, change=None, change_args=None, edit_click=None, snapshot_reader=None):
     rec, fake = recorder
     picking = action == "grasp"
     view = rec.observe("obs1" if picking else "obs2")
@@ -85,7 +86,19 @@ def _action(recorder, action, *, change=None, change_args=None):
     args = [action] + (["rim"] if picking else []) + ["right", "250", "180", str(req["frame"])]
     if change_args:
         change_args(args)
-    preview = rec.begin(req, op, choice, invocation_ref=ref, native_args=args)
+    click = None
+    if rec.meta.get("live_selection") or edit_click:
+        cap = view["capture"]
+        when = op["observed_monotonic_s"]
+        click = dict(x=req["x"], y=req["y"], bbox_xyxy=list(choice["bbox_xyxy"]), fully_visible=True,
+                     displayed_s=when-.01, clicked_s=when, clicked_ns=_BASE+round((when-30)*1e9),
+                     bridge_ref=trial.bridge_identity(_window(action)), web_frame_id=cap["web_frame_id"],
+                     image_sha256=cap["sha256"], depth_sha256=cap["depth_sha256"],
+                     **{k: v for k, v in features.items() if k != "noun"})
+        if edit_click:
+            click = edit_click(click)
+    preview = rec.begin(req, op, choice, invocation_ref=ref, native_args=args,
+                        live_click=click, snapshot_reader=snapshot_reader)
     assert preview["status"] == "recorded" and not preview["allows_motion"]
     fake.clock = 31.19 if picking else 32.19
     row = dict(status="completed", action=action, hand="right", frame=req["frame"],
@@ -110,6 +123,54 @@ def _check(path, status, **kwargs):
     assert result["status"] == status, (result["stage"], result.get("reason"))
     assert not any(result[k] for k in trial._CLOSED)
     return result
+
+
+@pytest.mark.parametrize("recorder", [True], indirect=True)
+def test_live_click_bound_to_both_views_and_required_on_replay(recorder):
+    root = _finish(recorder)
+    assert trial._load(root, "run.json")["live_selection"] is True
+    _check(root, "needs_independent_review")
+    event = trial._load(root, "place.json")
+    assert event.pop("live_click")["clear_support"] is True
+    (root / "place.json").write_text(json.dumps(event))
+    assert _check(root, "paused")["reason"] == "live_click_required"
+
+
+@pytest.mark.parametrize("recorder", [True], indirect=True)
+@pytest.mark.parametrize("patch", [
+    None, dict(x=251), dict(y=179), dict(bbox_xyxy=[230, 160, 280, 219]),
+    dict(bbox_xyxy=[230.0, 160, 280, 220]), dict(point_on_object=1), dict(clear_support=True),
+    dict(single_empty_light_container=False), dict(fully_visible=False), dict(bridge_ref="changed"),
+    dict(image_sha256="other"), dict(depth_sha256="other"), dict(web_frame_id=80003),
+    dict(clicked_s=30.41), dict(displayed_s=30.39), dict(displayed_s=30.54),
+    dict(clicked_ns=_BASE), dict(clicked_ns=_BASE+540_000_000), dict(clicked_s=float("nan")),
+])
+def test_live_missing_changed_or_late_click_pauses(recorder, patch):
+    rec, _ = recorder
+    with pytest.raises(ValueError):
+        _action(recorder, "grasp", edit_click=lambda c: None if patch is None else dict(c, **patch))
+    assert rec.stage == "paused" and rec.pending is None
+    assert _check(rec.folder, "paused")["stage"] == "grasp"
+
+
+def test_optional_click_checked_and_reader_only_sampled_after_bridge(recorder, monkeypatch):
+    rec, _ = recorder
+    bridge, sample = trial.begin_bridge, rec.snapshot
+    order = []
+
+    def checkpoint(*args, **kwargs):
+        order.append("bridge")
+        return bridge(*args, **kwargs)
+
+    def read():
+        order.append("sample")
+        return sample()
+
+    monkeypatch.setattr(trial, "begin_bridge", checkpoint)
+    monkeypatch.setattr(rec, "snapshot", lambda: pytest.fail("unused default snapshot"))
+    with pytest.raises(ValueError, match="different_selected_frame"):
+        _action(recorder, "grasp", edit_click=lambda c: dict(c, web_frame_id=0), snapshot_reader=read)
+    assert order == ["bridge", "sample"] and rec.stage == "paused"
 
 
 def test_record_and_read_back_once(recorder, monkeypatch, tmp_path):

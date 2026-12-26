@@ -102,11 +102,11 @@ def _check_cpu(jpeg, data, inventory):
     context = _context(jpeg, data, data["frame_id"])
     receipt = inventory.get("detector_receipt")
     _require(_matches(receipt, provider="local_cpu", model_sha256=MODEL_SHA, context=context)
-             and _matches(inventory, **context, source_kind="dexhand", synthetic=False, archived=False,
+             and _matches(inventory, **context, source_kind=data["source_kind"], synthetic=False, archived=False,
                           frames=[data["frame_id"]], image_size=[640, 480], receipt_sha256=digest(receipt)),
              "unlinked_cpu_receipt")
     semantic = semantic_inventory(jpeg, receipt["semantic"]["detections"], receipt["appearance"])
-    expected = review_relations(dict(context, source_kind="dexhand", synthetic=False, archived=False,
+    expected = review_relations(dict(context, source_kind=data["source_kind"], synthetic=False, archived=False,
                                      frames=[data["frame_id"]], image_size=[640, 480],
                                      objects=semantic["objects"], detector_receipt=receipt,
                                      receipt_sha256=digest(receipt)))

@@ -12,6 +12,7 @@ from time import monotonic, time_ns
 
 from core.structured_output import strict_json
 from .action_evidence import _id
+from .desk_placement import _number
 from .field_cup_return import _read
 from .fixed_bridge import begin_bridge, finish_bridge, review_bridge_return, review_bridge_start
 from .fixed_observation import capture_view, prepare_view, review_fixed_outcome
@@ -27,11 +28,29 @@ _ACTIONS = ("grasp", "place")
 _SCOPE = ("run_id", "task_id", "call_id", "scene_version", "observation_id")
 
 
+def transfer_id(parent):
+    """Reserve the host's call, even if a restart changes plan or scene."""
+    identifiers = ("run_id", "task_id", "call_id")
+    _require(_external(parent) and set(parent) == {*identifiers, "step_id", "plan_version", "scene_version"}
+             and all(_id(parent[k]) and not parent[k].startswith("probe-") for k in (*identifiers, "step_id"))
+             and type(parent["plan_version"]) is int and parent["plan_version"] > 0
+             and type(parent["scene_version"]) is int and parent["scene_version"] >= 0,
+             "invalid_fixed_parent")
+    return "transfer-" + digest({k: parent[k] for k in identifiers})[:32]
+
+
 def _session(meta):
     _require(_external(meta) and meta.get("hand") in ("left", "right")
              and all(_id(meta.get(k)) for k in ("run_id", "task_id", "clock_id", "operator"))
-             and meta.get("format") == "619.fixed.v1", "invalid_fixed_session")
-    return dict(run_id=meta["run_id"], task_id=meta["task_id"])
+             and ("live_selection" not in meta or meta["live_selection"] is True)
+             and meta.get("format") in ("619.fixed.v1", "619.fixed.v2"), "invalid_fixed_session")
+    scope = dict(run_id=meta["run_id"], task_id=meta["task_id"])
+    if meta["format"] == "619.fixed.v2":
+        _require(meta.get("live_selection") and _matches(meta.get("parent"), **scope)
+                 and meta.get("namespace") == transfer_id(meta["parent"]), "invalid_fixed_parent")
+    else:
+        _require("parent" not in meta and "namespace" not in meta, "invalid_fixed_session")
+    return scope
 
 
 def _operator(meta, row, refs):
@@ -61,6 +80,33 @@ def _check_clock(event, earliest_ns):
              "invalid_fixed_event_time")
 
 
+def bridge_identity(window):
+    """Compare the preflight bridge with the one at click, excluding call IDs and time."""
+    return digest({k: window.get(k) for k in ("bridge_id", "pid", "source", "log_id", "offset",
+                                              "process_ticks", "prefix_sha256")})
+
+
+def _check_live_click(view, event):
+    click, cap, window = event.get("live_click"), view["capture"], event["window"]
+    _require(_external(click), "live_click_required")
+    _require(click.get("bridge_ref") == bridge_identity(window), "bridge_changed_during_preview")
+    _require(_matches(click, web_frame_id=cap["web_frame_id"], image_sha256=cap["sha256"],
+                      depth_sha256=cap["depth_sha256"]), "different_selected_frame")
+    mark = event["selection"]
+    flags = ("fully_visible", "single_empty_light_container", "point_on_object", "clear_support")
+    _require(_matches(click, x=mark["x"], y=mark["y"], bbox_xyxy=mark["bbox_xyxy"])
+             and all(type(n) is int for n in click["bbox_xyxy"])
+             and all((k in click) == (k in mark) and click.get(k) is mark.get(k) for k in flags),
+             "live_selection_mismatch")
+    shown, when, stamp = click.get("displayed_s"), click.get("clicked_s"), click.get("clicked_ns")
+    sample = event["snapshot"]
+    _require(_number(shown) and _number(when) and type(stamp) is int
+             and cap["dexhand"]["stamp"] <= shown < when == event["operator"]["observed_monotonic_s"]
+             <= sample["started_s"] <= sample["sampled_s"] <= event["now"]
+             and view["received_ns"] <= stamp <= window["start_ns"] <= sample["observed_unix_ns"]
+             and 0 <= event["now"] - cap["dexhand"]["stamp"] <= .25, "invalid_click_window")
+
+
 def _start(meta, view, event, previous=None):
     """Reconstruct the decision at the original sample, never at replay time."""
     req, op = event["request"], event["operator"]
@@ -85,6 +131,8 @@ def _start(meta, view, event, previous=None):
              and event["recorded_ns"] - view["received_ns"] <= 250_000_000
              and op["observed_monotonic_s"] >= view["capture"]["dexhand"]["stamp"],
              "state_before_observation")
+    if meta.get("live_selection") or "live_click" in event:
+        _check_live_click(view, event)
     preview = review_fixed_pixel(view, req, op, event["selection"], now=event["now"])
     _require(preview["status"] == "preview", preview["reason"])
     return preview
@@ -133,7 +181,11 @@ def _context(meta, views, receipts, returned, observation_call_id):
     n = len(views)
     _require(n < 3 and n == len(receipts) and (n < 2 or returned is not None),
              "observation_out_of_order")
+    namespace = meta.get("namespace")
+    if namespace:
+        _require(observation_call_id == f"{namespace}.view{n+1}", "foreign_fixed_observation_call")
     return dict(**_session(meta), observation_call_id=observation_call_id, scene_version=n+1,
+                namespace=namespace,
                 previous=views[-1] if views else None, after_call_id=receipts[-1]["call_id"] if n else None,
                 after_ns=returned["accepted_ns"] if returned else receipts[0]["completed_ns"] if n else None)
 
@@ -155,9 +207,13 @@ class FixedTrial:
     No resume or overwrite. Keep raw stdout even for a rejected callback.
     """
     def __init__(self, folder, *, run_id, task_id, hand, operator, clock_id,
-                 camera, snapshot, dex_root, log_path=None):
+                 camera, snapshot, dex_root, log_path=None, live=False):
         self.meta = dict(run_id=run_id, task_id=task_id, hand=hand, operator=operator,
                          clock_id=clock_id, format="619.fixed.v1")
+        _require(type(live) is bool, "invalid_live_selection_mode")
+        if live:
+            self.meta["live_selection"] = True
+        self._attach_parent()
         _session(self.meta)
         self.folder = Path(folder)
         self.folder.mkdir(mode=0o700)
@@ -167,6 +223,9 @@ class FixedTrial:
         self.views, self.receipts = [], []
         self.returned = self.pending = None
         self.stage = "view1"
+
+    def _attach_parent(self):
+        """Only FixedTransfer supplies the v2 host scope and submission checks."""
 
     def _take(self, stage):
         current, self.stage = self.stage, "paused"
@@ -181,15 +240,19 @@ class FixedTrial:
         self.stage = ("grasp", "place", "done")[len(self.views)-1]
         return deepcopy(view)
 
-    def begin(self, request, operator, selection, *, invocation_ref, native_args):
+    def begin(self, request, operator, selection, *, invocation_ref, native_args,
+              live_click=None, snapshot_reader=None):
         """Check the original host arguments (action through frame), never launch them."""
         action = request.get("action")
         self._take(action)
         _require(action in _ACTIONS, "unknown_fixed_action")
         window = begin_bridge(self.root, request, log_path=self.log_path)
+        reader = self.snapshot if snapshot_reader is None else snapshot_reader
         event = deepcopy(dict(request=request, operator=operator, selection=selection, native_args=native_args,
-                              invocation_ref=invocation_ref, window=window, snapshot=self.snapshot(),
+                              invocation_ref=invocation_ref, window=window, snapshot=reader(),
                               now=monotonic(), recorded_ns=time_ns()))
+        if live_click is not None:
+            event["live_click"] = deepcopy(live_click)
         _save(self.folder, action + ".json", event)
         preview = _start(self.meta, self.views[-1], event, self.receipts[0] if self.receipts else None)
         if not 0 <= monotonic() - self.views[-1]["capture"]["dexhand"]["stamp"] <= .25:
@@ -200,7 +263,7 @@ class FixedTrial:
         return dict(_CLOSED, status="recorded", invocation_ref=invocation_ref,
                     preview_sha256=digest(preview), request_sha256=digest(request))
 
-    def reply(self, request, *, invocation_ref, exit_code, stdout):
+    def reply(self, request, *, invocation_ref, exit_code, stdout, stderr=None):
         """Use the host's actual invocation and unmodified bytes. None exit on timeout."""
         completed_ns = time_ns()
         _require(self.pending is not None, "no_pending_call")
@@ -210,6 +273,10 @@ class FixedTrial:
         with (self.folder / (action + ".stdout")).open("xb") as file:
             file.write(stdout)
         callback = {k: request[k] for k in _SCOPE}
+        if stderr is not None:
+            with (self.folder / (action + ".stderr")).open("xb") as file:
+                file.write(stderr)
+            callback["stderr_sha256"] = sha256(stderr).hexdigest()
         callback.update(source="g1config_agent", invocation_ref=invocation_ref, exit_code=exit_code,
                         completed_ns=completed_ns, request_sha256=digest(request),
                         event_sha256=digest(event), preview_sha256=digest(preview),
@@ -241,10 +308,14 @@ def review_fixed_trial(folder, *, review=None, detector=None):
     views, receipts, returned = [], [], None
     report = dict(_CLOSED, mode="fixed_trial", status="paused", stage="session",
                   control_returned=None, observations=[], receipts=receipts)
+    transfer = None
     try:
         _require(folder.is_dir() and not folder.is_symlink(), "invalid_fixed_directory")
         meta = _load(folder, "run.json")
         report.update(**_session(meta), operator=meta["operator"], hand=meta["hand"])
+        if meta["format"] == "619.fixed.v2":
+            from .fixed_transfer import TransferReview
+            transfer = TransferReview(folder, meta, report)
         for n in range(3):
             name = report["stage"] = f"view{n+1}"
             path = folder / name
@@ -255,6 +326,8 @@ def review_fixed_trial(folder, *, review=None, detector=None):
             description = dict(call_id=call, image_sha256=view["capture"]["sha256"],
                                web_frame_id=view["capture"]["web_frame_id"])
             report["observations"].append(description)
+            if transfer:
+                transfer.view(view, description)
             if detector is not None:
                 # Optional offline veto on the actual RGB. It supplies neither
                 # a command point nor a new timestamp or a physical verdict.
@@ -271,20 +344,30 @@ def review_fixed_trial(folder, *, review=None, detector=None):
             report["last_call_id"] = event["request"]["call_id"]
             preview = _start(meta, view, event, receipts[0] if n else None)
             _require(not (folder / (action + "-expired.json")).exists(), "expired_during_check")
+            if transfer:
+                transfer.submission(n, view, event, preview)
             report["stage"] = action + "-reply"
-            result = _receipt(event, preview, _load(folder, action + "-exit.json"),
-                              _read(folder, action + ".stdout"))
+            callback = _load(folder, action + "-exit.json")
+            if "stderr_sha256" in callback:
+                _require(sha256(_read(folder, action + ".stderr")).hexdigest() == callback["stderr_sha256"],
+                         "different_fixed_stderr")
+            result = _receipt(event, preview, callback, _read(folder, action + ".stdout"))
             receipts.append(result)
+            if transfer:
+                transfer.receipt(n, callback, result)
             _completed(result)
             if n:
                 report["stage"] = "handoff"
                 returned = _returned(meta, *receipts, _load(folder, "handoff.json"))
                 report.update(control_returned=True, handoff=returned)
         report["stage"] = "independent_review"
+        if transfer:
+            transfer.check_review(review)
         outcome = review_fixed_outcome(*views, grasp=receipts[0], place=receipts[1],
                                        returned=returned, review=review)
-        return dict(report, **outcome)
+        report.update(outcome)
     except ValueError as exc:
-        return dict(report, reason=str(exc))
+        report.update(reason=str(exc))
     except (OSError, KeyError, TypeError, AttributeError, IndexError, RecursionError, OverflowError):
-        return dict(report, reason="invalid_fixed_evidence")
+        report.update(reason="invalid_fixed_evidence")
+    return transfer.finish() if transfer else report

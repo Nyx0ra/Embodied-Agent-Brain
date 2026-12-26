@@ -30,6 +30,45 @@ def _matches_advice(advice, skill, args):
             and advice["confirmed"] == advice["verified_calls"])
 
 
+_SUBJECT = {
+    "place_seat": "chair_id", "place_water": "water_id", "move_slot": "cup_id",
+    "store_old_cup": "cup_id", "open_drawer": "drawer_id", "put_bowl": "bowl_id",
+    "close_drawer": "drawer_id", "discard_carton": "carton_id", "discard_right": "object_id",
+    "move_box": "box_id", "retrieve_cup": "cup_id", "place_demo_bowl": "bowl_id",
+    "tilt_empty": "cup_id", "shelve_bowl": "bowl_id", "stage_blue": "cup_id",
+}
+
+
+def _working_range(session, intent, report, row, cutoff, budget):
+    """Use the host's current task, original arrival and this exact camera exposure."""
+    from .operation_view import review_arrived_view, review_stationary_view
+
+    skill = intent["next_skill"]
+    oid = intent["bindings"][_SUBJECT[skill]]
+    arrival = row["arrival_seq"]
+    key = digest([skill, row["station_id"], arrival, report["verified_calls"], report.get("target", oid)])
+    prior = {e["observation_id"] for e in session.audit if e.get("stage") == "story_recommendation"
+             and e.get("view_check") == key and e["decision"] == "observe"
+             and e["observation_id"] != row["observation_id"]}
+    params = dict(skill=skill, object_id=oid, envelope=row["operation_envelope"],
+                  attempts=len(prior), budget=budget)
+    if arrival is None:
+        view = review_stationary_view(row["data"], **params)
+    elif row["arrival"] is None or arrival <= cutoff:
+        view = dict(status="paused", reason="current_station_handoff_required")
+    else:
+        view = review_arrived_view(row["data"], arrival=row["arrival"], **params)
+    result = dict(report, operation_view=view, view_check=key)
+    if _matches(view, status="host_review", target_id=oid, within_envelope=True):
+        return result
+    result.update(decision="observe" if view["status"] == "needs_observation" else "pause",
+                  reason=view["reason"], missing=[view.get("blocked_reason") or view["reason"]],
+                  required_skill=skill)
+    result.pop("bindings")
+    result.pop("next_skill")
+    return result
+
+
 def _available(report, specs, ctx):
     """Report a missing consumer, preserving progress and avoiding a repeat scene query."""
     from agent_v1.tools import SchemaError, validate
@@ -44,15 +83,30 @@ def _available(report, specs, ctx):
         name = "discard_right"
         args = discard_bindings(name, args)
     if report["story"] == "02" and name == "move_slot" and name not in specs and "dexhand_grasp" in specs:
-        from .topagent_native_slot import project_slot_args
+        from .topagent_native_slot import project_slot_sequence
         try:
-            args = project_slot_args(args, report["offset_m"])
-        except (KeyError, TypeError, ValueError):
-            return dict(report, decision="observe", reason="measured_offset_required")
+            args = project_slot_sequence(report)
+        except (KeyError, TypeError, ValueError) as exc:
+            outside = str(exc) == "remaining_moves_outside_side_range"
+            result = dict(report, decision="report" if outside else "observe",
+                          reason=str(exc) if outside else "measured_offset_required",
+                          required_skill="move_slot", missing=["compatible_slot_skill" if outside
+                                                              else "signed_three_slot_measurement"])
+            for field in ("bindings", "next_skill"):
+                result.pop(field, None)
+            return result
         name = "dexhand_grasp"
     if name in specs:
         try:
             validate(args, specs[name].parameters)
+            if specs[name].meta.get("native_return") and name in ("discard_right", "shelve_bowl", "dexhand_grasp"):
+                # The workstation receives a task or a text label, not our instance ID.
+                # Apply its actual ambiguity check before offering a doomed approval.
+                from agent_v1 import observation
+                from agent_v1.external import _unique
+                objects = observation.frame_objects(_latest(ctx.observations))
+                _unique({oid: dict(obj, noun=obj.get("noun", obj.get("label")))
+                         for oid, obj in objects.items()}, args, name)
             if name in ("discard_right", "shelve_bowl"):
                 from agent_v1.whole_body import check_roles
                 data = _latest(ctx.observations)["data"]
@@ -61,7 +115,7 @@ def _available(report, specs, ctx):
                 stations = {item["station"] for item in items.values() if item.get("station")}
                 if data.get("robot_station"):
                     stations.add(data["robot_station"])
-                _require(len(stations) <= 1 and data.get("held") is None, "check_station_and_hands")
+                _require(len(stations) <= 1 and data.get("held", "unknown") is None, "check_station_and_hands")
                 check_roles(name, items, args, objects)
             return dict(report, next_skill=name, bindings=args)
         except SchemaError:
@@ -88,13 +142,15 @@ def _same_cup_plan(session, ctx, report):
         return False
     signed = pre["distance_cm"] * (1 if pre["place"] == "left" else -1) / 100
     return (abs(signed - report["offset_m"]) <= 1e-6
+            and all(k in report and digest(pre.get(k)) == digest(report[k])
+                    for k in ("axis_in_plan", "axis_frame_id", "slot_axis_m", "measurement_ref"))
             and slot_bindings(pre["slot_objects"]) == report["slot_bindings"])
 
 
 def story_registry(number, *, actions, session_for, frame_for, inventory_for_frame,
                    receipt_for, review_for, still_current, effect_for=None, catalog=None,
                    cup_before=None, invalidated_seq=None, options_for=None, bindings=None, stations=None,
-                   native_registry=None):
+                   native_registry=None, view_budget=1):
     """Wrap only operator-approved SkillSpec instances supplied by the host.
 
     review_story is a passive host query. Its result must agree at approval
@@ -105,6 +161,7 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
     from agent_v1.tools import SkillSpec, ToolRegistry
 
     _rules(number)
+    _require(type(view_budget) is int and view_budget >= 0, "invalid_view_budget")
     _require(all(callable(f) for f in (session_for, frame_for, inventory_for_frame, receipt_for,
                                        review_for, still_current)), "missing_story_providers")
     specs = tuple(actions)
@@ -128,11 +185,17 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
     def evaluate(ctx, checked=None):
         session = session_for()
         _require(_scope_matches(session, ctx), "foreign_host_context")
-        report = _evaluate(session, number, review_for=review_for, receipt_for=receipt_for,
-                           invalidated_seq=invalidated_seq() if invalidated_seq else None,
-                           options=options_for() if options_for else None, checked=checked, stations=stations,
-                           verifying=ctx.skill == "verify_effect")
-        return _available(report, available, ctx)
+
+        def prepare(intent, latest, cutoff):
+            report = _available(intent, available, ctx)
+            if report["decision"] != "review_action" or not session.state.get("story_context"):
+                return report
+            return _working_range(session, intent, report, latest, cutoff, view_budget)
+
+        return _evaluate(session, number, review_for=review_for, receipt_for=receipt_for,
+                         invalidated_seq=invalidated_seq() if invalidated_seq else None,
+                         options=options_for() if options_for else None, checked=checked, stations=stations,
+                         verifying=ctx.skill == "verify_effect", prepare_action=prepare)
 
     def review(_, ctx):
         report = evaluate(ctx)
@@ -144,9 +207,15 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
             if queries:
                 report["protection_lookups"] = queries
         ctx.emit("story_recommendation", signature=_signature(report), decision=report["decision"],
+                 reviewed_observation_id=(_latest(ctx.observations) or {}).get("observation_id"),
+                 navigation_issue=report.get("navigation_issue"),
+                 reason=report.get("reason"), missing=report.get("missing", []),
+                 assisted=report.get("assisted"), next_skill=report.get("next_skill"),
+                 station_id=report.get("station_id"), required_skill=report.get("required_skill"),
+                 view_check=report.get("view_check"), operation_view=report.get("operation_view"),
                  sources=report.get("sources", {}),
                  confirmed=report["confirmed"], observation_id=report.get("observation_id"),
-                 question=report.get("question"))
+                 question=report.get("question"), question_text=report.get("question_text"))
         return dict(status="ok", data=report)
 
     def bind(args, ctx):
@@ -174,6 +243,11 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
         return dict(status="ok", data=dict(data, status="ready", candidate_ids=[oid],
                     selected_object_id=oid, needs_followup=False, followup=None))
 
+    def shelf_pair(step_id, args):
+        from .field_shared_shelf import review_story_shelf
+        return review_story_shelf(session_for(), step_id=step_id, args=args,
+                                  review_for=review_for, catalog=catalog)
+
     def guard(spec):
         def guarded(args, ctx):
             try:
@@ -186,6 +260,10 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
                         or not _same_cup_plan(session, ctx, report)
                         or spec.name != single and still_current(ctx, deepcopy(_latest(ctx.observations))) is not True):
                     return dict(status="rejected", data=dict(reason="review_current_story_before_action", sent=False))
+                if spec.name == "shelve_bowl":
+                    pair = shelf_pair(ctx.step_id, args)
+                    if pair["status"] != "preview_only":
+                        return dict(status="rejected", data=dict(reason=pair["reason"], sent=False))
                 ctx.emit("story_review_used", sources=report["sources"])
             except _UNUSABLE:
                 return dict(status="rejected", data=dict(reason="incomplete_story_preflight", sent=False))
@@ -221,6 +299,8 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
     registry.register(replace(original_bind, handler=bind, version="619-story-role1"), replace=True)
     if p0:
         registry.register(p0.get("review_step"))
+        if single == "shelve_bowl":
+            registry.review_shelf_pair = shelf_pair
     for spec in specs:
         registry.register(guard(p0.get(spec.name) if spec.name == single else spec))
     schema = dict(type="object", properties={}, additionalProperties=False)

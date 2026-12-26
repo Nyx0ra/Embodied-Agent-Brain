@@ -1,14 +1,54 @@
 """Connect the reviewed 619 slot intent to TopAgent's native DexHand skill."""
 from hashlib import sha256
+from math import dist, isclose
 
 from core.structured_output import strict_json
 from .action_evidence import _id
-from .desk_placement import _number
+from .desk_placement import _number, _vector
 from .topagent_effect import _external
 from .v6_log import _matches, _require, digest
 
 
 NATIVE_SLOT_SKILL = "dexhand_grasp"
+SLOT_MEASUREMENT = ("axis_in_plan", "axis_frame_id", "slot_axis_m", "measurement_ref")
+
+
+def estimated_slot_geometry(*records):
+    return any(row.get(k, False) is not False for row in records
+               for k in ("estimated", "estimated_object", "estimated_depth"))
+
+
+def source_cup_conflict(*records):
+    """Only the selected cup's explicit facts can contradict its empty-cup review."""
+    return any(row.get("held_by") is not None or row.get("in_use", False) is not False
+               or any(row.get(k, True) is not True for k in ("empty", "interior_visible", "stable"))
+               for row in records)
+
+
+def terminal_cup_conflict(*records):
+    return any(row.get(k) is False for row in records
+               for k in ("destination_matched", "stable", "upright", "released", "hand_clear"))
+
+
+def measured_slot_offset(facts, src, dst):
+    """Signed landing displacement along the measured B[:, 1] axis in metres.
+
+    The three centre projections are ordered by the reviewed table viewpoint.
+    Either axis orientation is legal. No distance limit belongs to the table.
+    """
+    slots, axis = facts.get("slot_axis_m"), facts.get("axis_in_plan")
+    _require(all(type(i) is int and 0 <= i < 3 for i in (src, dst)) and src != dst,
+             "distinct_slot_indices_required")
+    _require(not estimated_slot_geometry(facts), "measured_slot_geometry_required")
+    _require(facts.get("axis_verified") is True and _id(facts.get("measurement_ref"))
+             and _id(facts.get("axis_frame_id")) and facts.get("unit", "m") == "m"
+             and _vector(axis, 3) and isclose(dist(axis, [0, 0, 0]), 1, abs_tol=1e-6)
+             and _vector(slots, 3) and (slots[0] < slots[1] < slots[2] or slots[0] > slots[1] > slots[2]),
+             "measured_three_slot_axis_required")
+    shift = slots[dst] - slots[src]
+    _require(_number(shift) and _number(facts.get("offset_m")) and shift * facts["offset_m"] > 0
+             and isclose(facts["offset_m"], shift, abs_tol=1e-6, rel_tol=0), "signed_slot_offset_conflict")
+    return facts["offset_m"]
 
 
 def project_slot_args(bindings, offset_m):
@@ -18,7 +58,27 @@ def project_slot_args(bindings, offset_m):
     return dict(object_id=bindings["cup_id"], place="left" if offset_m > 0 else "right")
 
 
+def project_slot_sequence(report):
+    """Keep the original table intact if the remaining native side moves do not fit."""
+    from .table_transfer import _SLOTS, _SWAP
+
+    args = report["bindings"]
+    src, dst = args["src"], args["dst"]
+    signed = measured_slot_offset(report, src, dst)
+    remaining = [(_SLOTS.index(a), _SLOTS.index(b)) for a, b, _ in _SWAP]
+    _require((src, dst) in remaining, "unexpected_slot_path")
+    slots = report["slot_axis_m"]
+    for a, b in remaining[remaining.index((src, dst)):]:
+        _require(.06 <= round(abs(slots[b] - slots[a]), 9) <= .16,
+                 "remaining_moves_outside_side_range")
+    return project_slot_args(args, signed)
+
+
 def _slot_proposal(proposal, args, **scope):
+    try:
+        offset = measured_slot_offset(proposal, proposal["src"], proposal["dst"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
     return (isinstance(args, dict)
             and set(args) == {"object_id", "place"} and _id(args["object_id"])
             and args["place"] in ("left", "right")
@@ -28,6 +88,8 @@ def _slot_proposal(proposal, args, **scope):
             and all(type(proposal.get(k)) is int and 0 <= proposal[k] <= 2 for k in ("src", "dst"))
             and proposal["src"] != proposal["dst"]
             and _number(proposal.get("distance_cm")) and 6 <= proposal["distance_cm"] <= 16
+            and abs(proposal["distance_cm"] / 100 - abs(offset)) <= 1e-6
+            and args["place"] == ("left" if offset > 0 else "right")
             and _id(proposal.get("instance_id")) and _id(proposal.get("review_ref")))
 
 

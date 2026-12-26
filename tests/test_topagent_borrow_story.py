@@ -1,7 +1,9 @@
 """Controlled 619 borrowed-cup histories, including independent process records."""
+from hashlib import sha256
+
 import pytest
 
-from scene_memory.topagent_borrow_story import review_borrow
+from scene_memory.topagent_borrow_story import review_borrow, review_phone_borrow
 from test_topagent_table_story import _journal_row
 
 
@@ -38,6 +40,23 @@ def _borrow_row(rows, station, positions, *, bowl=None, skill=None, color=None, 
             other = next(oid for oid, obj in old_objects.items() if obj.get("noun") == "cup" and oid != old_cup)
             args.update(protected_id=other, bowl_id=prior["facts"]["bowl"]["object_id"])
     row = _journal_row(rows, station, facts, objects, skill=skill, args=args)
+    if n > 1 and station in ("small", "home"):
+        start = next((r for r in reversed(rows[:-1]) if r["action"]), rows[0])
+        initial = rows[0]["facts"]
+        missing, = (slot for slot, cup in initial["cups"].items() if cup is None)
+        protected, = (cup["instance_id"] for cup in initial["cups"].values() if cup)
+        common = dict(run_id="run", task_id="task", map_version="map", clock_id="shared",
+                      independent_of_executor=True, verified=True, table_instance_id=initial["table_instance_id"])
+        facts["protection_history"] = dict(
+            common, item_id=protected, continuous=True, visible=True, identity_verified=True, motion_detected=False,
+            before=start["observation_id"], after=row["observation_id"], source_ref=f"protection-{n}",
+            interval_ns=[start["data"]["exposure_ns"], row["data"]["exposure_ns"]])
+        if station == "small" and positions:
+            facts["return_route"] = dict(
+                common, observation_id=row["observation_id"], source_ref=f"route-{n}",
+                from_station=station, station_id=rows[0]["station_id"], destination=missing,
+                item_id=next(cup["instance_id"] for cup in cups.values() if cup),
+                carry_supported=True, path_clear=True, destination_free=True, controlled_release=True)
     if not skill:
         return row
     if skill == "retrieve_cup":
@@ -63,19 +82,21 @@ def _borrow_row(rows, station, positions, *, bowl=None, skill=None, color=None, 
     return row
 
 
-def borrow_rows(*, color="blue", found_long=False):
+def borrow_rows(*, color="blue", found_long=False, centered=False):
     rows = []
     other = "white" if color == "blue" else "blue"
     home = dict(left="blue", right="white")
     departure = {slot: cup for slot, cup in home.items() if cup == other}
-    _borrow_row(rows, "home", departure, bowl="side")
+    initial = "center" if centered else "side"
+    _borrow_row(rows, "home", departure, bowl=initial)
     _borrow_row(rows, "long", {"left": color} if found_long else {})
     if found_long:
         return rows
     _borrow_row(rows, "small", {"left": color})
-    _borrow_row(rows, "home", home, bowl="side", skill="retrieve_cup", color=color)
-    _borrow_row(rows, "home", home, bowl="side")
-    _borrow_row(rows, "home", home, bowl="center", skill="place_demo_bowl", color=color)
+    _borrow_row(rows, "home", home, bowl=initial, skill="retrieve_cup", color=color)
+    if not centered:
+        _borrow_row(rows, "home", home, bowl=initial)
+        _borrow_row(rows, "home", home, bowl="center", skill="place_demo_bowl", color=color)
     _borrow_row(rows, "home", home, bowl="center")
     _borrow_row(rows, "home", home, bowl="center", skill="tilt_empty", color=color)
     return rows
@@ -142,6 +163,19 @@ def test_visual_final_cups_without_tilt_never_confirm_gesture():
     assert outcome["decision"] == "observe" and len(outcome["confirmed"]) == 2
 
 
+@pytest.mark.parametrize("kind", ["wrong_upright_event", "unstable_landing", "not_empty"])
+def test_tilt_alone_cannot_cover_upright_release_or_an_empty_cup(kind):
+    rows = borrow_rows(centered=True)
+    last = rows[-1]["facts"]
+    if kind == "wrong_upright_event":
+        last["process"][2]["item_id"] = "white-instance"
+    else:
+        last["cups"]["left"]["stable" if kind == "unstable_landing" else "empty"] = False
+    result = review_borrow(rows)
+    assert result["decision"] == "pause" and result["failure"]
+    assert result["confirmed"] == [rows[3]["action"]["call_id"]]
+
+
 def test_tilt_rejects_another_receiver_and_same_color_protected_replacement():
     rows = borrow_rows()
     rows[-1]["facts"]["process"][1]["receiver_id"] = "different-pink-bowl"
@@ -163,6 +197,7 @@ def test_process_reference_cannot_be_reused_for_a_later_action():
 
 def test_home_story_role_uses_the_linked_map_station_id_for_process():
     rows = borrow_rows()
+    rows[2]["facts"]["return_route"]["station_id"] = "brown-desk-v2"
     for row in rows:
         if row["station_id"] == "home":
             row["station_id"] = row["data"]["robot_station"] = "brown-desk-v2"
@@ -191,3 +226,160 @@ def test_small_table_needs_independent_borrowed_identity_and_visible_interior(ki
     result = review_borrow(rows)
     assert result["memory"]["target"] == "blue"
     assert result["decision"] in ("observe", "clarify") and not result["confirmed"]
+
+
+def test_phone_replay_uses_only_layouts_without_assigning_action_or_identity():
+    # Deliberately reverse the labels and supply wrong historical answers.
+    trials = {key: dict(video_sha256=sha256(key.encode()).hexdigest(), departure=start, returned="BW",
+                        decision=dict(target=wrong), goals=[dict(target=wrong)])
+              for key, start, wrong in (("B", "B0", "blue"), ("A", "0W", "white"))}
+    record = dict(trials=trials, execution_authorized=False, sent=False, physical_result_verified=False)
+    result = review_phone_borrow(record)
+    assert result["decision"] == "report" and not result["confirmed"] and "next_skill" not in result
+    assert result["trials"] == {
+        "B": dict(target="white", selected="right", protected="blue", leave="left", without_departure=None),
+        "A": dict(target="blue", selected="left", protected="white", leave="right", without_departure=None)}
+    trials["A"]["departure"] = "?"
+    assert review_phone_borrow(record)["decision"] == "observe"
+    trials["A"].update(departure="0W", video_sha256=trials["B"]["video_sha256"])
+    assert not review_phone_borrow(record)["trials"]
+
+
+def test_long_search_requires_covered_inventory_and_independent_exclusions():
+    rows = borrow_rows()[:2]
+    search = rows[-1]
+    objects = search["data"]["objects"]
+    objects["stack"] = dict(noun="cup", material="paper", stacked=True)
+    objects["other"] = dict(noun="cup", color="blue", on="long-table", placement_status="direct")
+    assert review_borrow(rows)["station"] == "long"
+    search["facts"]["excluded_cups"] = {
+        "stack": dict(object_id="stack", kind="paper_stack", material="paper", stacked=True, verified=True,
+                      independent_of_executor=True, source_ref="stack-review"),
+        "other": dict(object_id="other", kind="other_cup", instance_id="another-blue", identity_verified=True,
+                      identity_method="physical_marker", identity_ref="other-tag", verified=True,
+                      independent_of_executor=True, source_ref="other-review")}
+    assert review_borrow(rows)["station"] == "small"
+    other = search["facts"]["excluded_cups"]["other"]
+    other["instance_id"] = "blue-instance"
+    assert review_borrow(rows)["station"] == "long"
+    other["instance_id"] = "another-blue"
+    objects["stack"]["occluded"] = True
+    assert review_borrow(rows)["station"] == "long"
+
+
+def test_unknown_route_needs_its_own_review_and_unavailable_route_only_reports_location():
+    rows = borrow_rows()[:3]
+    facts = rows[-1]["facts"]
+    route = facts.pop("return_route")
+    assert review_borrow(rows)["reason"] == "verified_return_to_original_slot_required"
+    facts["return_route"] = dict(route, destination="right")
+    assert review_borrow(rows)["decision"] == "observe"
+    facts["return_route"] = dict(route, path_clear=False)
+    result = review_borrow(rows)
+    assert result["decision"] == "report" and result["station"] == "small"
+    assert "next_skill" not in result and not result["confirmed"]
+
+
+def test_late_pair_registry_can_fill_a_gap_but_cannot_replace_the_original():
+    rows = borrow_rows()[:3]
+    registry = rows[0]["facts"].pop("cup_ids")
+    rows[-1]["facts"].update(cup_ids=registry, cup_registry_ref="checked-pair")
+    assert review_borrow(rows)["next_skill"] == "retrieve_cup"
+    rows[0]["facts"]["cup_ids"] = dict(registry, blue="different-blue")
+    assert review_borrow(rows)["reason"] == "borrowed_cup_registry_conflict"
+
+
+@pytest.mark.parametrize("index", [2, 4, 6])
+def test_clear_hands_and_current_unclipped_view_before_every_action(index):
+    rows = borrow_rows()[:index+1]
+    row = rows[-1]
+    row["data"]["held"] = "something"
+    assert review_borrow(rows)["decision"] == "observe"
+    row["data"]["held"] = None
+    row["data"]["objects"][row["facts"]["cups"]["left"]["object_id"]]["clipped"] = True
+    assert review_borrow(rows)["decision"] == "observe"
+
+
+@pytest.mark.parametrize("index", [2, 3, 5, 6, 7])
+def test_protected_cup_interval_includes_search_wait_and_operation(index):
+    rows = borrow_rows()[:index+1]
+    facts = rows[-1]["facts"]
+    record = facts["protection_history"]
+    record["interval_ns"][0] += 1
+    result = review_borrow(rows)
+    assert result["decision"] == "observe" and len(result["confirmed"]) == (index-2)//2
+    record["interval_ns"][0] -= 1
+    record["motion_detected"] = True
+    assert review_borrow(rows)["decision"] == "pause"
+
+
+def test_protection_evidence_cannot_be_a_motion_event_or_a_different_clock():
+    rows = borrow_rows()
+    facts = rows[-1]["facts"]
+    history = facts["protection_history"]
+    history["clock_id"] = "other"
+    assert review_borrow(rows)["decision"] == "observe"
+    history.update(clock_id="shared", source_ref=facts["process"][1]["source_ref"])
+    assert review_borrow(rows)["reason"] == "independent_cup_process_required"
+
+
+def test_no_second_centering_action_for_a_centered_or_displaced_bowl():
+    rows = borrow_rows(centered=True)
+    assert review_borrow(rows[:-1])["next_skill"] == "tilt_empty"
+    result = review_borrow(rows)
+    assert result["decision"] == "complete" and len(result["confirmed"]) == 2
+    rows = borrow_rows()[:-1]
+    bowl = rows[-1]["facts"]["bowl"]
+    bowl["position"] = "unknown"
+    assert review_borrow(rows)["decision"] == "observe"
+    bowl["position"] = "side"
+    result = review_borrow(rows)
+    assert result["decision"] == "pause" and "next_skill" not in result
+
+
+def test_manual_return_after_search_and_intervention_during_retrieval_are_separate():
+    rows = borrow_rows()[:3]
+    terminal = _borrow_row(rows, "home", dict(left="blue", right="white"), bowl="center")
+    terminal["facts"]["assistance"] = "manual_return"
+    assert review_borrow(rows)["reason"] == "assisted_memory_choice_only"
+    rows = borrow_rows()
+    rows[3]["facts"]["assistance"] = "manual_return"
+    result = review_borrow(rows)
+    assert result["decision"] == "pause" and not result["confirmed"]
+
+
+def test_newer_terminal_evidence_cannot_be_ignored_or_trigger_another_gesture():
+    rows = borrow_rows()
+    latest = _borrow_row(rows, "home", dict(left="blue", right="white"), bowl="center")
+    assert review_borrow(rows)["decision"] == "complete"
+    latest["facts"]["cups"]["left"]["upright"] = None
+    result = review_borrow(rows)
+    assert result["decision"] == "observe" and "next_skill" not in result
+    latest["facts"]["protected_stationary"] = False
+    assert review_borrow(rows)["decision"] == "pause"
+
+
+@pytest.mark.parametrize("role,change", [
+    ("left", dict(instance_id="other-blue")), ("left", dict(empty=False)),
+    ("left", dict(interior_visible=False)), ("bowl", dict(position="side")),
+    ("bowl", dict(instance_id="different-bowl")), ("right", dict(motion_detected=True))])
+def test_same_frame_inventory_can_veto_an_otherwise_positive_review(role, change):
+    rows = borrow_rows()
+    before = role == "left"
+    row = rows[2] if before else rows[-1]
+    item = row["facts"]["bowl"] if role == "bowl" else row["facts"]["cups"][role]
+    row["data"]["objects"][item["object_id"]].update(change)
+    verdict = review_borrow(rows[:3] if before else rows)
+    assert verdict["decision"] == ("clarify" if before else "pause")
+    assert len(verdict["confirmed"]) == (0 if before else 2) and "next_skill" not in verdict
+
+
+@pytest.mark.parametrize("index,change", [
+    (0, dict(source_kind="executor")), (1, dict(direction_verified=False)),
+    (2, dict(upright=False)), (3, dict(released=False))])
+def test_named_event_cannot_override_executor_origin_or_negative_process_evidence(index, change):
+    rows = borrow_rows(centered=True)
+    rows[-1]["facts"]["process"][index].update(change)
+    verdict = review_borrow(rows)
+    assert verdict["decision"] in ("pause", "observe")
+    assert verdict["confirmed"] == [rows[3]["action"]["call_id"]]

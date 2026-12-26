@@ -111,6 +111,183 @@ def desk_rows():
     return [opening, shelf, before, landing, returned, staged]
 
 
+def prepositioned_rows():
+    """Direct initial observation of the empty box on the assigned mat, no move or return."""
+    opening, shelf, before, _, returned, staged = desk_rows()
+    box = before["facts"]["box"]
+    box.update(inside_mat=True, stable=True, box_off_table=True)
+    box["mat"].update(occupancy="occupied", occupant_id=box["box_id"])
+    opening["facts"]["box"] = box
+    opening["data"]["objects"].update(before["data"]["objects"])
+    for key in ("relation_review", "relation_evidence_sha256"):
+        opening["data"][key] = before["data"][key]
+    for row in (opening, returned, staged):
+        desk = row["facts"]["desk"]
+        desk.pop("box_call_id")
+        desk.pop("previously_occluded_by")
+        desk.update(box_id=box["box_id"], mat_id=box["mat_id"])
+    returned.pop("navigation")
+    return [opening, shelf, returned, staged]
+
+
+def test_prepositioned_box_needs_fresh_desk_but_no_move_or_return():
+    rows = prepositioned_rows()
+    opening = review_desk(rows[:1])
+    assert opening["next_skill"] == "shelve_bowl" and opening["box_already_on_mat"]
+    assert opening["box_observation_id"] == "obs-1"
+    assert review_desk(rows[:2])["decision"] == "observe"
+    assert review_desk(rows[:3])["next_skill"] == "stage_blue"
+    result = review_desk(rows)
+    assert result["decision"] == "complete", result
+    assert result["confirmed"] == ["shelve_bowl-call", "stage_blue-call"]
+    assert result["box_location"] == "mat-instance"
+
+
+def test_native_host_executes_only_two_actions_for_prepositioned_box(tmp_path):
+    from test_topagent_story_host import drive_story
+
+    host, trace, calls, _ = drive_story(tmp_path, "05", prepositioned_rows())
+    assert host.status == "completed", trace
+    assert [name for _, name, _ in calls] == ["shelve_bowl", "stage_blue"]
+
+
+@pytest.mark.parametrize("change", ["wrong_mat", "wrong_box", "unseen", "held", "unknown", "occupied", "archived"])
+def test_prepositioned_box_requires_the_same_empty_box_on_the_assigned_mat(change):
+    rows = prepositioned_rows()
+    opening = rows[0]
+    box = opening["facts"]["box"]
+    if change == "wrong_mat":
+        box["mat_id"] = "elsewhere"
+    elif change == "wrong_box":
+        box["mat"]["occupant_id"] = "neighbor"
+    elif change == "unseen":
+        box["mat"].pop("fully_visible")
+    elif change == "held":
+        opening["data"]["objects"]["b3"]["held_by"] = "gripper"
+    elif change == "archived":
+        box["archived"] = True
+    else:
+        opening["data"]["relation_review"]["boxes"]["b3"] = change
+    result = review_desk(rows)
+    assert result["decision"] in ("observe", "pause")
+    assert "box_location" not in result
+
+
+@pytest.mark.parametrize(("change", "decision", "reason"), [
+    ("cable", "report", "cable_in_zone"),
+    ("occluded", "observe", "partial_occlusion"),
+    ("motion", "pause", "protected_white_cup_moved"),
+    ("stale", "observe", "fresh_desk_observation_required"),
+    ("fictional_call", "pause", "prepositioned_box_desk_context_conflict"),
+])
+def test_prepositioned_box_keeps_white_protection_and_zone_checks(change, decision, reason):
+    rows = prepositioned_rows()[:3]
+    desk = rows[-1]["facts"]["desk"]
+    if change == "cable":
+        desk["cable_in_zone"] = True
+    elif change == "occluded":
+        desk["full_zone_visible"] = False
+    elif change == "motion":
+        desk["white_history"]["motion_detected"] = True
+    elif change == "stale":
+        rows[-1]["data"]["exposure_ns"] = rows[1]["data"]["exposure_ns"]
+    else:
+        desk["box_call_id"] = "nonexistent-call"
+    result = review_desk(rows)
+    assert (result["decision"], result["reason"]) == (decision, reason)
+    assert result["confirmed"] == ["shelve_bowl-call"] and result["box_already_on_mat"]
+    if change == "cable":
+        assert result["keep_blue_at_right"] and result["paused"]
+
+
+def test_a_later_desk_observation_can_invalidate_the_final_state():
+    rows = prepositioned_rows()
+    recheck = deepcopy(rows[-1])
+    recheck.update(seq=7, action=None, observation_id="obs-7")
+    recheck["data"]["exposure_ns"] = 70 * NS
+    _cup_view(recheck, centre=True)
+    recheck["facts"]["desk"]["white_history"]["motion_detected"] = True
+    result = review_desk(rows + [recheck])
+    assert result["reason"] == "protected_white_cup_moved"
+    assert result["confirmed"] == ["shelve_bowl-call", "stage_blue-call"]
+
+
+@pytest.mark.parametrize("story", ["03", "05"])
+@pytest.mark.parametrize("phase", ["box_before", "box_landing"])
+@pytest.mark.parametrize("conflict", ["held_by", "inside", "support", "archived"])
+def test_shared_box_rejects_conflicting_item_even_with_a_positive_task_review(story, phase, conflict):
+    from scene_memory.topagent_cleanup_story import review_cleanup
+    from test_topagent_cleanup_story import cleanup_rows
+
+    check, rows = (review_cleanup, cleanup_rows()) if story == "03" else (review_desk, desk_rows())
+    index = next(i for i, row in enumerate(rows) if row["stage"] == phase)
+    row = rows[index]
+    data = row["data"]
+    oid = row["facts"]["box"]["box_object_id"]
+    if conflict == "support":
+        if phase == "box_before":
+            data["objects"][oid]["on"] = row["facts"]["box"]["mat_object_id"]
+        else:
+            data["relation_review"] = dict(placement={oid: "direct"})
+    elif conflict == "archived":
+        row["facts"]["box"]["archived"] = True
+    else:
+        data["objects"][oid][conflict] = "another-person" if conflict == "held_by" else "storage"
+    result = check(rows[:index + 1])
+    assert result["decision"] in ("pause", "observe") and "move_box-call" not in result["confirmed"], result
+    assert check(rows)["decision"] != "complete"
+
+
+@pytest.mark.parametrize("prepositioned", [True, False])
+@pytest.mark.parametrize("change", ["mat", "box", "held", "history", "history_executor", "wrong_source", "stale"])
+def test_blue_effect_cannot_ignore_changed_box_or_white_evidence(change, prepositioned):
+    rows = prepositioned_rows() if prepositioned else desk_rows()
+    effect = rows[-1]
+    desk = effect["facts"]["desk"]
+    if change == "mat":
+        desk["box_on_mat"] = False
+    elif change == "box":
+        prior = rows[0] if prepositioned else rows[3]
+        effect["facts"]["box"] = dict(prior["facts"]["box"], inside_mat=False)
+    elif change == "held":
+        effect["data"]["objects"][desk["cups"][0]["object_id"]]["held_by"] = "operator"
+    elif change == "history":
+        desk["white_history"]["archived"] = True
+    elif change == "history_executor":
+        desk["white_history"]["source_kind"] = "executor"
+    elif change == "wrong_source":
+        desk["white_history"]["image_sha256"] = rows[0]["data"]["image_sha256"]
+    else:
+        effect["data"]["exposure_ns"] = rows[-2]["data"]["exposure_ns"]
+    result = review_desk(rows)
+    assert result["decision"] in ("pause", "observe"), result
+    assert "stage_blue-call" not in result["confirmed"]
+    assert result["confirmed"][0] == "shelve_bowl-call"
+
+
+def test_same_station_move_still_needs_a_later_view_of_the_original_desk():
+    rows = desk_rows()
+    landing, returned = rows[3:5]
+    landing["station_id"] = "desk"
+    landing.pop("navigation")
+    returned.pop("navigation")
+    assert review_desk(rows[:4])["decision"] == "observe"
+    assert review_desk(rows)["decision"] == "complete"
+    returned["data"]["exposure_ns"] = landing["data"]["exposure_ns"]
+    assert review_desk(rows)["reason"] == "post_stop_desk_exposure_required"
+
+
+def test_prepositioned_box_can_be_confirmed_by_a_second_initial_look():
+    rows = prepositioned_rows()
+    refreshed = deepcopy(rows[0])
+    rows[0]["facts"]["box"]["mat"].pop("fully_visible")
+    assert review_desk(rows[:1])["decision"] == "observe"
+    refreshed.update(observation_id="opening-recheck", seq=2)
+    refreshed["data"]["exposure_ns"] += NS
+    refreshed["facts"]["box"]["source_ref"] = "new-box-view"
+    assert review_desk([rows[0], refreshed])["next_skill"] == "shelve_bowl"
+
+
 @pytest.mark.parametrize(("length", "decision", "skill", "nconfirm"), [
     (1, "review_action", "shelve_bowl", 0), (2, "observe", None, 1),
     (3, "review_action", "move_box", 1), (4, "observe", None, 2),
@@ -249,4 +426,6 @@ def test_opening_reference_survives_another_shelf_pre_action_view():
     result = review_desk([opening, refresh])
     assert result["white_reference"] == "obs-1"
     assert result["bindings"] == {"bowl_id": "new-bowl", "rack_id": "new-rack", "layer": 2}
-    assert review_desk([opening, refresh, shelf])["reason"] == "shelf_action_does_not_match_pre_action_binding"
+    rejected = review_desk([opening, refresh, shelf])
+    assert rejected["reason"] == "shelf_action_does_not_match_pre_action_binding"
+    assert rejected["confirmed"] == []

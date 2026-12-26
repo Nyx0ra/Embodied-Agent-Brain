@@ -48,7 +48,9 @@ def _table_row(rows, station, positions, *, anchor=None, skill=None, src=None, d
                            identity_method="physical_marker", identity_verified=True, identity_ref=f"tag-{local}")
     facts = dict(table_id=table, table_instance_id=f"{table}-instance", viewpoint="demo_left_to_right",
                  cup_area_visibility="full", slots=slots, hands_clear=True, path_clear=True, same_surface=True,
-                 buffer_clear=True, bypass_clear=True, regrasp_clear=True, axis_verified=True, offset_m=.12,
+                 buffer_clear=True, bypass_clear=True, regrasp_clear=True, axis_verified=True,
+                 slot_axis_m=[.08, 0., -.08], axis_in_plan=[0., 1., 0.],
+                 axis_frame_id="base", measurement_ref=f"measured-{station}-{n}",
                  grasp_clear=True, storage_clear=True, in_use=busy, signup_clear=True)
     args = None
     if anchor is not None:
@@ -60,10 +62,12 @@ def _table_row(rows, station, positions, *, anchor=None, skill=None, src=None, d
         if skill == "move_slot":
             indices = {"left": 0, "center": 1, "right": 2}
             args.update(src=indices[src], dst=indices[dst])
+            axis = rows[-1]["facts"]["slot_axis_m"]
+            facts["final_plan_offset_m"] = rows[-1]["facts"]["offset_m"] = axis[args["dst"]] - axis[args["src"]]
         else:
             args["destination"] = dst
         facts.update(moved_object_ids=[prior["instance_id"]], released=True, protected_stationary=True,
-                     final_plan_offset_m=.12, bypassed_protected_cup=True, regrasp_observed=True)
+                     bypassed_protected_cup=True, regrasp_observed=True)
     return _journal_row(rows, station, facts, objects, skill=skill, args=args, p0=p0)
 
 
@@ -76,9 +80,9 @@ def table_rows(*, color="blue", same_order=False, wait=True):
     initial = dict(before) if same_order else dict(left=color, right=other)
     _table_row(rows, "brown", initial, anchor=reference)
     if not same_order:
-        for index, (src, dst) in enumerate((("left", "center"), ("right", "left"), ("center", "right"))):
+        for src, dst in (("left", "center"), ("right", "left"), ("center", "right")):
             initial[dst] = initial.pop(src)
-            _table_row(rows, "brown", initial, anchor=reference, skill="move_slot", src=src, dst=dst, p0=index == 0)
+            _table_row(rows, "brown", initial, anchor=reference, skill="move_slot", src=src, dst=dst, p0=True)
             _table_row(rows, "brown", initial, anchor=reference)
     demo = rows[-1]["observation_id"]
     if wait:
@@ -124,6 +128,48 @@ def test_busy_table_waits_and_concealed_same_color_replacement_blocks_resume():
     assert changed["confirmed"] == waiting["confirmed"]
 
 
+@pytest.mark.parametrize("flag,decision", [("in_use", "wait"), ("estimated_depth", "observe")])
+def test_busy_brown_table_or_estimated_geometry_prevents_the_first_move(flag, decision):
+    rows = table_rows()
+    assert rows[0]["facts"]["in_use"] and review_table(rows[:2])["decision"] == "review_action"
+    rows[1]["facts"][flag] = True
+    assert review_table(rows[:2])["decision"] == decision
+    assert review_table(rows)["confirmed"] == []
+
+
+def test_new_reference_before_arrival_changes_the_required_order_and_anchor_together():
+    rows = []
+    first = _table_row(rows, "long", dict(left="white", right="blue"), busy=True)
+    latest = _table_row(rows, "long", dict(left="blue", right="white"), busy=True)
+    brown = _table_row(rows, "brown", dict(left="blue", right="white"), anchor=first["observation_id"])
+    brown["facts"]["offset_m"] = -.08
+    assert review_table(rows)["reason"] == "other_table_continuity_required"
+    brown["facts"]["long_unchanged_since"] = latest["observation_id"]
+    assert review_table(rows)["reason"] == "long_table_availability_required"
+    latest["facts"]["slots"]["left"]["instance_id"] = "replacement"
+    assert review_table(rows)["reason"] == "table_or_cup_identity_changed"
+
+
+def test_repeat_sign_in_check_supersedes_clearance_and_storage_before_the_final_brown_view():
+    rows = table_rows()[:-1]
+    original = rows[-1]
+    latest = _table_row(rows, "long", dict(store1="white", store2="blue"),
+                        anchor=original["facts"]["brown_unchanged_since"])
+    final = _table_row(rows, "brown", dict(left="white", right="blue"), anchor=original["observation_id"])
+    assert review_table(rows)["reason"] == "other_table_continuity_required"
+    final["facts"]["long_unchanged_since"] = latest["observation_id"]
+    assert review_table(rows)["decision"] == "complete"
+    latest["facts"]["signup_clear"] = False
+    assert review_table(rows)["reason"] == "sign_in_clearance_required"
+    refreshed = _table_row(rows, "long", dict(store1="white", store2="blue"),
+                           anchor=original["facts"]["brown_unchanged_since"])
+    _table_row(rows, "brown", dict(left="white", right="blue"), anchor=refreshed["observation_id"])
+    assert review_table(rows)["decision"] == "complete"
+    slots = latest["facts"]["slots"]
+    slots["store1"], slots["store2"] = slots["store2"], slots["store1"]
+    assert review_table(rows)["reason"] == "unrequested_table_change"
+
+
 def test_wrong_attempt_cannot_accept_same_color_in_storage_and_keeps_progress():
     rows = table_rows(same_order=True)
     store = next(i for i, row in enumerate(rows) if (row["action"] or {}).get("skill") == "store_old_cup")
@@ -149,3 +195,86 @@ def test_second_move_rejects_a_disagreeing_measured_direction_at_final_attempt()
     result = review_table(rows)
     assert result["reason"] == "final_plan_offset_conflict" and result["failure"]
     assert len(result["confirmed"]) == 1
+
+
+def test_only_the_original_sample_changes_the_decision_on_the_same_brown_table():
+    swapped = table_rows(color="blue")
+    matched = table_rows(color="white", same_order=True)
+    assert swapped[1]["data"]["objects"] == matched[1]["data"]["objects"]
+    assert swapped[0]["facts"]["slots"] != matched[0]["facts"]["slots"]
+    assert review_table(matched[:2])["reason"] == "long_table_availability_required"
+    assert [review_table(swapped[:end])["offset_m"] for end in (2, 4, 6)] == [-.08, .16, -.08]
+    assert len(review_table(swapped)["confirmed"]) - len(review_table(matched)["confirmed"]) == 3
+
+
+@pytest.mark.parametrize("change", [
+    dict(offset_m=.08), dict(slot_axis_m=[.08, -.08, 0.]), dict(slot_axis_m=[.08, 0., 0.]),
+    dict(axis_frame_id=""), dict(axis_in_plan=[0, 0, 2]), dict(unit="cm"), dict(measurement_ref=""),
+    dict(bypass_clear=False), dict(regrasp_clear=None),
+])
+def test_do_not_strand_the_first_cup_with_a_known_path_or_geometry_gap(change):
+    rows = table_rows()
+    rows[1]["facts"].update(change)
+    assert review_table(rows[:2])["decision"] in ("pause", "observe")
+
+
+def test_scalar_or_estimate_is_not_an_original_plan_but_keeps_confirmed_moves():
+    rows = table_rows()
+    rows[4]["action"]["verified"] = False
+    result = review_table(rows)
+    assert result["reason"] == "independent_cup_step_and_final_plan_required"
+    assert result["confirmed"] == [rows[2]["action"]["call_id"]]
+    rows[4]["facts"]["estimated_depth"] = True
+    assert review_table(rows)["reason"] == "estimated_geometry_not_final_plan"
+
+
+def test_ambiguous_endpoint_or_unknown_third_cup_does_not_authorize_first_move():
+    rows = table_rows()[:2]
+    slots, items = rows[1]["facts"]["slots"], rows[1]["data"]["objects"]
+    items["unknown"] = dict(noun="cup")
+    assert review_table(rows)["decision"] == "observe"
+    del items["unknown"]
+    slots["left"]["instance_id"] = rows[0]["facts"]["table_instance_id"]
+    assert review_table(rows)["decision"] == "clarify"
+
+
+def test_newer_terminal_counterevidence_revokes_the_two_table_verdict():
+    rows = table_rows(same_order=True)
+    assert review_table(rows)["decision"] == "complete"
+    _table_row(rows, "brown", dict(left="white", right="blue"), anchor=rows[-2]["observation_id"])
+    rows[-1]["facts"]["other_table_unchanged"] = False
+    result = review_table(rows)
+    assert result["reason"] == "other_table_changed" and len(result["confirmed"]) == 2
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("held", "cup_still_in_use"), ("changed", "table_or_cup_identity_changed"),
+    ("occupied", "table_slot_occupancy_conflict"), ("archive", "independent_table_evidence_required"),
+    ("table", "table_or_cup_identity_changed"), ("hidden", "current_two_cup_inventory_required"),
+])
+def test_current_slot_review_cannot_mask_an_object_or_frame_conflict(fault, reason):
+    rows = table_rows()[:2]
+    data, facts = rows[-1]["data"], rows[-1]["facts"]
+    cup = facts["slots"]["left"]
+    if fault == "held":
+        cup["held_by"] = "visitor"
+    elif fault == "changed":
+        data["objects"][cup["object_id"]]["instance_id"] = "replacement-same-color"
+    elif fault == "occupied":
+        data["objects"]["box"] = dict(noun="box", on=facts["table_id"], slot="center")
+    elif fault == "archive":
+        data["archived"] = True
+    elif fault == "table":
+        data["objects"][facts["table_id"]]["instance_id"] = "unrelated-table"
+    else:
+        cup["visible"] = False
+    result = review_table(rows)
+    assert result["reason"] == reason and result["decision"] != "review_action"
+
+
+def test_storage_cannot_be_confirmed_while_another_person_holds_the_next_cup():
+    rows = table_rows(same_order=True)
+    first = next(r for r in rows if r["action"])
+    first["facts"]["slots"]["right"]["held_by"] = "visitor"
+    result = review_table(rows)
+    assert result["decision"] == "pause" and result["failure"] and not result["confirmed"]

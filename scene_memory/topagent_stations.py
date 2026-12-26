@@ -54,6 +54,9 @@ def preview_station(scene, target_id, sample, *, camera, registration, grid, bac
     pos, yaw = candidate["alignment_error_m_rad"]
     _require(pos <= FIELD_LIMITS["pos_tol"] and yaw <= FIELD_LIMITS["yaw_tol"],
              "registration_exceeds_host_limits")
+    _require(isinstance(bridge_status, dict)
+             and bridge_status.get("map_version", review["navigation_map"]) == review["navigation_map"],
+             "bridge_map_mismatch")
     transform = registration["alignment"]["frames"][scene.coordinate_frame]
     bridge_map = Registration(registration["frame_id"], (*transform["translation_m"], transform["yaw_rad"]))
     source = f"{scene.map_id}/o{target_id}/sample/{sample}"
@@ -72,10 +75,11 @@ def preview_station(scene, target_id, sample, *, camera, registration, grid, bac
 
 
 def review_station_view(inventory, *, skill, target, capture=None, handoff=None, stations=None,
-                        envelope=None, attempts=0, budget=1):
+                        envelope=None, attempts=0, budget=1, require_controller=False):
     """A missing navigation result does not suppress diagnostics on a saved A/B frame."""
     data = inventory.get("inventory", inventory) if isinstance(inventory, dict) else None
-    nav = review_posnav(capture, stations=stations, handoff=handoff, inventory=data)
+    nav = review_posnav(capture, stations=stations, handoff=handoff, inventory=data,
+                        require_controller=require_controller)
     view = review_operation_view(inventory, skill=skill, target=target, navigation=nav,
                                  envelope=envelope, attempts=attempts, budget=budget)
     return dict(view, navigation=nav)
@@ -83,7 +87,7 @@ def review_station_view(inventory, *, skill, target, capture=None, handoff=None,
 
 def review_station_pixel(*, request, observation, capture, jpeg, binding, pixel_evidence,
                          host_state, snapshot, now, clock_id, navigation_capture,
-                         handoff, stations, skill, envelope):
+                         handoff, stations, skill, envelope, require_controller=False):
     """TopAgent's post-navigation check. No movement or control-socket operations.
 
     The world observation must contain the reviewed inventory. 'capture' is its
@@ -97,13 +101,15 @@ def review_station_pixel(*, request, observation, capture, jpeg, binding, pixel_
     try:
         data = observation["data"]
         view = review_station_view(data, skill=skill, target=binding["query"], envelope=envelope,
-                                   capture=navigation_capture, handoff=handoff, stations=stations)
+                                   capture=navigation_capture, handoff=handoff, stations=stations,
+                                   require_controller=require_controller)
         report["station"] = view
         if view["status"] != "host_review":
             return dict(report, reason=view["reason"])
         _require(view["target_id"] == binding["selected_object_id"], "different_station_target")
         _require(_matches(capture, **{k: data[k] for k in (
-            "clock_id", "timestamp_source", "exposure_ns", "after_call_id")}), "unlinked_exposure")
+            "map_version", "clock_id", "timestamp_source", "exposure_ns", "after_call_id")}),
+            "unlinked_exposure")
         _require(status["status"] == "observed", "current_uncontested_dashboard_required")
         signals = status["signals"]
         _require(all(signals[k] == "online" for k in ("body", "arms", "hands", "camera")),

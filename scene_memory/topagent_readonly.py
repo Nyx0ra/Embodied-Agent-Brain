@@ -7,8 +7,8 @@ from core.structured_output import strict_json
 
 from .action_evidence import _id
 from .box_capture_link import _CAMERA_KEYS, coral_frame_problem
-from .station_frame import (CAMERA_KINDS, camera_linked, camera_source, normalize_initial_coral_frame,
-                            same_camera_service, validate_rgb_image)
+from .station_frame import (CAMERA_KINDS, camera_linked, camera_source, exposure_bounds,
+                            normalize_initial_coral_frame, same_camera_service, validate_rgb_image)
 from .topagent_binding import binding_specs
 from .topagent_preview import shelf_preview
 from .topagent_shelf import QUERIES, appearance_regions, review_shelf, semantic_regions
@@ -114,6 +114,10 @@ def _capture_result(data, capture, jpeg, inventory, appearance_profile, semantic
             and type(capture.get("exposure_ns")) is int and capture["exposure_ns"] >= 0):
         data.update(clock_id=capture["clock_id"], exposure_ns=capture["exposure_ns"],
                     timestamp_source="exposure")
+    if "exposure_error_ns" in capture:
+        _require("exposure_ns" in data, "invalid_exposure_interval")
+        exposure_bounds(capture)
+        data["exposure_error_ns"] = capture["exposure_error_ns"]
     if inventory is None:
         cues = appearance_regions(jpeg, appearance_profile) if appearance_profile is not None else None
         if cues:

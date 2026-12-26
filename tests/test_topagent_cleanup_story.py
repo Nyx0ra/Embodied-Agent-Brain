@@ -239,3 +239,73 @@ def test_new_desk_view_resolves_equipment_coverage_without_repeating_navigation(
     assert review_cleanup(rows)["reason"] == "equipment_comparison_missing"
     result = review_cleanup([*rows, fresh])
     assert result["decision"] == "complete" and len(result["confirmed"]) == 4
+
+
+def combined_rows():
+    rows = cleanup_rows(discard="discard_right")
+    before, put, close = rows[:3]
+    action = put["action"]
+    action["control"].update(close["action"]["control"], drawer_operation="store_and_close")
+    close["action"] = action
+    close["data"]["after_call_id"] = action["call_id"]
+    scope = {k: _ID[k] for k in ("bowl_id", "cabinet_id", "drawer_id")}
+    scope.update(run_id="run", task_id="task", clock_id="common-clock", action_id=action["call_id"],
+                 before=before["observation_id"], after=close["observation_id"], method="independent_observation")
+    close["facts"]["drawer"]["events"] = [
+        dict(scope, kind="bowl_stable_inside", source_ref="side-1", interval_ns=[23*NS, 24*NS],
+             drawer_open=True, bowl_inside=True, bowl_stable=True, released=True),
+        dict(scope, kind="drawer_closed", source_ref="side-2", interval_ns=[25*NS, 26*NS], drawer_open=False)]
+    return [before, close, *rows[3:]]
+
+
+def test_one_original_storage_call_can_cover_two_independently_reviewed_effects():
+    rows = combined_rows()
+    report = review_cleanup(rows)
+    assert report["decision"] == "complete"
+    assert report["confirmed"] == ["put_bowl-call", "discard_right-call", "move_box-call"]
+    assert report["drawer_effects"] == dict(bowl_stored="put_bowl-call", drawer_closed="put_bowl-call")
+    assert review_cleanup(rows[:2])["reason"] == "inspect_bin"
+
+
+@pytest.mark.parametrize("fault", ["absent", "late", "wrong_call", "wrong_bowl", "reused", "no_scope"])
+def test_closed_front_does_not_prove_storage_or_authorize_a_second_closure(fault):
+    rows = combined_rows()
+    events = rows[1]["facts"]["drawer"]["events"]
+    if fault == "absent":
+        events.pop(0)
+    elif fault == "late":
+        events[0]["interval_ns"] = [26*NS, 27*NS]
+    elif fault == "wrong_call":
+        events[0]["action_id"] = "other"
+    elif fault == "wrong_bowl":
+        events[0]["bowl_id"] = "other"
+    elif fault == "reused":
+        events[0]["source_ref"] = events[1]["source_ref"]
+    else:
+        rows[1]["action"]["control"].pop("drawer_operation")
+    report = review_cleanup(rows[:2])
+    assert report["decision"] == "observe" and not report["confirmed"] and "next_skill" not in report
+
+
+def test_same_local_label_cannot_override_a_conflicting_instance_or_held_object():
+    rows = cleanup_rows(discard="discard_right")
+    data = rows[3]["data"]
+    obj = data["objects"][data["disposal"]["carton_id"]]
+    obj["instance_id"] = _ID["box_id"]
+    assert review_cleanup(rows[:4])["decision"] == "observe"
+    obj.update(instance_id=_ID["carton_id"], held_by="other-person")
+    assert "next_skill" not in review_cleanup(rows[:4])
+    rows[1]["station_id"] = "other"
+    assert review_cleanup(rows[:2])["reason"] == "cleanup_action_at_wrong_station"
+
+
+def test_unchanged_equipment_requires_the_original_type_and_live_observation():
+    rows = cleanup_rows()
+    record = rows[-1]["facts"]["equipment"]["equipment-instance"]
+    obj = rows[-1]["data"]["objects"][record["object_id"]]
+    obj["noun"] = "chair"
+    assert review_cleanup(rows)["reason"] == "equipment_comparison_missing"
+    obj["noun"] = "device"
+    record["archived"] = True
+    assert review_cleanup(rows)["decision"] == "observe"
+    assert review_cleanup(rows)["confirmed"][-1] == "move_box-call"

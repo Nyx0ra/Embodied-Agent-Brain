@@ -147,6 +147,21 @@ def test_outcome_only_supports_the_observed_substep():
         assert not result["sent"] and not result["physical_result_verified"]
 
 
+def test_legacy_side_placement_uses_the_last_attempt_and_its_current_target():
+    case = outcome()
+    case["review"]["object_id"] = "cup"
+    for attempt in (2, 1):
+        plan = dict(json.loads(case["raw_plan"]), attempt=attempt)
+        case["raw_plan"] = json.dumps(plan).encode()
+        checksum = sha256(case["raw_plan"]).hexdigest()
+        case["receipt"]["result"]["data"]["plan_sha256"] = case["review"]["plan_sha256"] = checksum
+        assert (review_cup_outcome(**case)["decision"] == "placement_supported") == (attempt == 2)
+    case = outcome()
+    case["review"]["object_id"] = "cup"
+    case["ctx"].observations[-1]["data"]["objects"]["cup"]["upright"] = False
+    assert review_cup_outcome(**case)["decision"] != "placement_supported"
+
+
 @pytest.mark.parametrize("change", [
     dict(released=False), dict(stable=False), dict(destination_matched=False), dict(hand_clear=None),
     dict(instance_id="other"), dict(archived=True), dict(after_call_id="other"), dict(attempt=1),

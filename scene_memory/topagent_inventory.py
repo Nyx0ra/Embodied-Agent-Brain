@@ -19,7 +19,8 @@ from .v6_log import _matches, _require, digest
 
 _LINK = ("run_id", "task_id", "observation_call_id", "evidence_ref", "image_sha256")
 _CONTEXT = _LINK + ("camera_session", "source_id", "frame_id", "web_frame_id", "scene_version",
-                    "map_version", "after_call_id", "device_timestamp_ms")
+                    "map_version", "after_call_id", "device_timestamp_ms",
+                    "clock_id", "timestamp_source", "exposure_ns", "exposure_error_ns")
 _ROW = {"id", "label", "color", "kind", "confidence", "on_id", "evidence", "boxes", "px"}
 
 

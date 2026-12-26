@@ -53,10 +53,23 @@ def _final_check(host, spec, step, args, record):
                 return "changed_step_identity_or_goal"
         if story and not _same_cup_plan(host, SimpleNamespace(skill=spec.name, step_id=sid), report):
             return "inconsistent_slot_review"
+        if story and spec.name == "shelve_bowl":
+            pair = host.registry.review_shelf_pair(sid, args)
+            if pair["status"] != "preview_only":
+                return pair["reason"]
     return None
 
 
 class _ReviewBoundary:
+    def _stale_preflight(self, call):
+        stale = super()._stale_preflight(call)
+        if stale or "story_restart_seq" not in self.state:
+            return stale
+        last = _latest(self.state["observations"])
+        if not last or last["seq"] <= self.state["story_restart_seq"]:
+            return "observe_after_restart"
+        return None
+
     def _can_finish(self):
         if not super()._can_finish():
             return False

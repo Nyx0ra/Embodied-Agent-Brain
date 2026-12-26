@@ -1,5 +1,6 @@
 """Review local D3, G1_NAV and operation-view files. No device or model calls."""
 import argparse
+from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -28,6 +29,7 @@ PROBES = [
 # Original 2026-10-21 map, cleaned and packaged as 619_go2base. This check is
 # deliberately restricted to the known grid layout, not arbitrary NPZ exports.
 GO2BASE = "bc56e8d1e48fd363101723d10c5e392d22b40f65c8729fe88b11a0c8bf37effd"
+ARCHIVE = Path("data/619-navigation")
 
 
 def diagnose_identity(scene, reports, raw, *, backoff=None):
@@ -67,7 +69,54 @@ def _read(path):
     return strict_json(path.read_bytes()) if path else None
 
 
+def review_navigation_archive(root=ARCHIVE):
+    """Recompute the two independent diagnostics from the original 619 files.
+
+    The three files are archival inputs. A controller-local run number cannot
+    identify a TopAgent task. Neither the old grid nor a later dashboard snapshot
+    is evidence of the map actually loaded for any specific navigation request.
+    """
+    root = Path(root)
+    graph, grid, log = (root / name for name in (
+        "scene.zip", "619_go2base.npz", "controller.log"))
+    sources = {"scene": graph.as_posix(), "grid": grid.as_posix(), "controller": log.as_posix()}
+    errors = {}
+    identity, navigation = None, None
+    try:
+        scene = load_d3_scene(graph)
+        identity = diagnose_identity(scene, [], grid.read_bytes())
+        identity.update(scene_map_id=scene.map_id, scene_frame=scene.coordinate_frame)
+    except (OSError, ValueError, KeyError) as exc:
+        errors["map"] = str(exc)
+    try:
+        with log.open(encoding="utf-8-sig") as lines:
+            navigation = review_navigation_log(lines)
+        traces = navigation["traces"]
+        navigation["terminal_counts"] = dict(Counter(t["status"] for t in traces))
+        navigation["completed_commands"] = [t["run"] for t in traces if t["completion_reported"]]
+        navigation["host_verified_arrivals"] = []
+        navigation["host_verified_stops"] = []
+        # A compact per-run index. The log subcommand retains every phase change.
+        for trace in traces:
+            trace.pop("changes", None)
+        if not traces or navigation["malformed_lines"]:
+            errors["controller"] = "missing_or_malformed_controller_trace"
+    except (OSError, UnicodeDecodeError) as exc:
+        errors["controller"] = str(exc)
+    return dict(status="paused", reason="archive_incomplete" if errors else "unregistered_scene_and_unlinked_calls",
+                sources=sources, errors=errors, identity_diagnostic=identity, navigation=navigation,
+                missing=["same_origin_map_or_bounded_registration", "loaded_navigation_version_and_station",
+                         "original_host_request_effective_goal_and_reply", "controller_session_and_run_link",
+                         "measured_final_pose_and_station_tolerance", "StopMove", "BalanceStand",
+                         "control_released", "receiver_accepted", "post_transfer_exposure_on_common_clock",
+                         "camera_calibration_and_skill_envelope"],
+                next_step="bind_one_navigation_map_station_and_retain_same_call_return_before_operation_review",
+                execution_authorized=False, sent=False, retry_allowed=False, physical_result_verified=False)
+
+
 def review(args):
+    if args.command == "archive":
+        return review_navigation_archive(args.root)
     if args.command == "status":
         return review_g1config_status(_read(args.snapshot))
     if args.command == "log":
@@ -104,6 +153,8 @@ def review(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    archive = commands.add_parser("archive", help="Original D3, 619_go2base and local G1_NAV diagnostics")
+    archive.add_argument("--root", type=Path, default=ARCHIVE)
     status = commands.add_parser("status", help="Review an archived 619 dashboard sample, never a live gate")
     status.add_argument("--snapshot", type=Path, required=True)
     graph = commands.add_parser("map", help="Local D3 ZIP and optional target IDs for scene-frame sampling")
@@ -121,7 +172,7 @@ def main(argv=None):
     view = commands.add_parser("view", help="Saved frame review or inventory and optional linked evidence")
     view.add_argument("--review", type=Path, required=True)
     view.add_argument("--context", type=Path, help="review_station_view keywords. Default is a 05 bowl check")
-    for sub in (graph, log, view, status):
+    for sub in (graph, log, view, status, archive):
         sub.add_argument("--output", type=Path, help="New report file, otherwise stdout")
     args = parser.parse_args(argv)
     try:
@@ -138,6 +189,8 @@ def main(argv=None):
     if args.command == "view" and result["status"] != "host_review":
         return 2
     if args.command == "status" and result["status"] != "archived":
+        return 2
+    if args.command == "archive" and result["errors"]:
         return 2
     return 0
 

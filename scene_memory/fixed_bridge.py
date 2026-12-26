@@ -47,12 +47,12 @@ def _pane(pid, *, dead):
              and re.fullmatch(r"\$[0-9]+", session) and server.isdecimal()
              and owner == str(pid) and keep == "on", "arm_pane_owner_mismatch")
     _require(mode == alt == x == "0" and exited == ("1" if dead else "0")
-             and rc == ("0" if dead else ""), "arm_pane_not_settled")
+             and (rc == "" or (dead and rc == "0")), "arm_pane_not_settled")
     _require(all(n.isdecimal() for n in (count, limit, h, w, y)), "invalid_arm_pane")
     _require(0 <= int(count) < int(limit) and int(y) < int(h), "arm_pane_history_unavailable")
     identity = dict(server=server, session=session, window=window, tty=tty, pane=pane,
                     height=int(h), width=int(w), limit=int(limit))
-    return identity, int(count), int(y)
+    return identity, int(count), int(y), rc
 
 
 def _foreground(pid, tty):
@@ -70,7 +70,7 @@ def _foreground(pid, tty):
 
 
 def _capture(pid, state, *, dead):
-    pane, history, y = state
+    pane, history, y, _ = state
     data = _tmux("capture-pane", "-p", "-t", pane["pane"], "-S", "-", "-E", "-")
     _require(_pane(pid, dead=dead) == state, "arm_pane_changed")
     lines = data.split(b"\n")
@@ -87,7 +87,7 @@ def _begin_pane(root, request, first):
     socket = root / ".arm.sock"
     pid = native._owner(socket)
     state = _pane(pid, dead=False)
-    pane, history, _ = state
+    pane, history, _, _ = state
     log_id, ticks = _foreground(pid, pane["tty"])
     lines = _capture(pid, state, dead=False)
     _require(lines and lines[-1] == _START, "bridge_startup_unconfirmed")
@@ -99,18 +99,39 @@ def _begin_pane(root, request, first):
                 history_size=history, process_ticks=ticks, prefix_sha256=_prefix(lines))
 
 
+def _exit_source(window, rc):
+    """tmux 3.2a can retain its dead child with an empty pane_dead_status."""
+    pid = window["pid"]
+    process = Path("/proc") / str(pid)
+    try:
+        process.stat()
+    except FileNotFoundError:
+        # A reaped process has no kernel exit record. Require tmux's own zero.
+        _require(rc == "0" and process.parent.is_dir(), "arm_pane_not_settled")
+        return "tmux"
+    raw = (process / "stat").read_bytes()
+    # The comm field may itself contain spaces and closing parentheses.
+    prefix, sep, tail = raw.rpartition(b") ")
+    fields = tail.split()
+    _require(sep and prefix.startswith(f"{pid} (".encode()) and len(fields) >= 50,
+             "bridge_exit_unconfirmed")
+    # Linux proc_pid_stat fields 3, 4, 22 and 52 (raw wait status).
+    _require(fields[0] == b"Z", "bridge_process_present")
+    _require(fields[1] == window["pane"]["server"].encode("ascii")
+             and fields[19] == str(window["process_ticks"]).encode(), "bridge_changed")
+    _require(fields[49] == b"0", "bridge_exit_unconfirmed")
+    return "proc_zombie"
+
+
 def _finish_pane(root, window):
     pid = window["pid"]
     _require(not os.path.lexists(root / ".arm.sock"), "bridge_socket_present")
-    try:
-        (Path("/proc") / str(pid)).stat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise ValueError("bridge_process_present")
     state = _pane(pid, dead=True)
     _require(state[0] == window["pane"] and state[1] >= window["history_size"], "arm_pane_changed")
+    exit_source = _exit_source(window, state[3])
     lines = _capture(pid, state, dead=True)
+    _require(_exit_source(window, state[3]) == exit_source, "bridge_changed")
+    _require(not os.path.lexists(root / ".arm.sock"), "bridge_socket_present")
     pos = window["offset"]
     _require(_prefix(lines[:pos]) == window["prefix_sha256"], "arm_pane_history_changed")
     delta = lines[pos:]
@@ -120,7 +141,8 @@ def _finish_pane(root, window):
         if not delta[0]:
             delta.pop(0)
     _require(delta == [native.ZERO.encode(), native.EXIT.encode()], "bridge_release_unconfirmed")
-    return dict(window, lines=[native.ZERO, native.EXIT], end_ns=time.time_ns(), end_offset=len(lines))
+    return dict(window, lines=[native.ZERO, native.EXIT], end_ns=time.time_ns(), end_offset=len(lines),
+                exit_source=exit_source, pane_dead_status=state[3])
 
 
 def _regular(log_path):
@@ -269,6 +291,13 @@ def review_bridge_return(request, window, release, snapshot, operator, *, now, c
     try:
         result = _current(request, snapshot, window, operator, now, clock_id, True)
         _window(release, request)
+        # Older successful tmux records predate exit_source. New records must
+        # identify the kernel as the source if tmux supplied no exit status.
+        if "exit_source" in release or "pane_dead_status" in release:
+            _require(window["source"] == "bridge_tmux"
+                     and (release.get("exit_source"), release.get("pane_dead_status")) in
+                     (("tmux", "0"), ("proc_zombie", ""), ("proc_zombie", "0")),
+                     "bridge_exit_unconfirmed")
         # The older stdout reader drops unrelated lines. This drive emits nothing
         # on a healthy handoff beyond the two prints (plus a possible tty echo).
         increments = (2, 3) if window["source"] == "bridge_tmux" else (_EXIT_BYTES,)

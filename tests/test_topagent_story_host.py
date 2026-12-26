@@ -157,12 +157,13 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
         stamp = info["exposure_ns"] + int(preaction)
         if preaction:
             captured.pop("navigation", None)
-            white_history = captured["facts"].get("desk", {}).get("white_history")
-            if white_history:
-                white_history["interval_ns"][1] = stamp
+            facts = captured["facts"]
+            for history in (facts.get("desk", {}).get("white_history"), facts.get("protection_history")):
+                if history:
+                    history["interval_ns"][1] = stamp
         elif ctx.target and native_cycle and link_effect_to_preaction:
             before_obs = host.state["observations"][-1]["observation_id"]
-            for role in ("box", "discard"):
+            for role in ("box", "discard", "drawer"):
                 for event in captured["facts"].get(role, {}).get("events", []):
                     assert event["before"] == ids[rows[index - 2]["observation_id"]]
                     event["before"] = before_obs
@@ -259,7 +260,8 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
         return goal, dict(view, **params, step_id=sid, object_id=item["object_id"], instance_id=item["instance_id"],
                           reference_slots=_slots(rows[0]), same_surface=facts["same_surface"],
                           axis_verified=facts["axis_verified"], destination_free=view["demo_slots"][params["dst"]] is None,
-                          path_clear=facts["path_clear"], offset_m=facts["offset_m"], axis_in_plan=[0, 1, 0],
+                          path_clear=facts["path_clear"], offset_m=facts["offset_m"],
+                          **{k: facts[k] for k in ("axis_in_plan", "axis_frame_id", "slot_axis_m", "measurement_ref")},
                           bypass_clear=facts["bypass_clear"], other_table_unchanged=facts["other_table_unchanged"],
                           empty=True, stable=item["stable"], hands_free=facts["hands_clear"], interior_visible=True,
                           identity_method="independent_review", identity_ref="two-table-tracker")
@@ -376,14 +378,15 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
         upstream.register(replace(upstream.get("dexhand_grasp"), handler=native_slot_handoff), replace=True)
         skills.append(upstream.get("dexhand_grasp"))
         native["native_registry"] = upstream
-    registry = build_registry(number, actions=skills, session_for=lambda: host,
-                              frame_for=frame, inventory_for_frame=inventory, receipt_for=original,
-                              review_for=review_for, still_current=lambda *_: True, effect_for=effects,
-                              catalog=catalog, cup_before=cup_before, options_for=options or (lambda: replies),
-                              stations=stations, **native)
+    ports = dict(frame_for=frame, inventory_for_frame=inventory, receipt_for=original,
+                 review_for=review_for, still_current=lambda *_: True, effect_for=effects,
+                 catalog=catalog, cup_before=cup_before, options_for=options or (lambda: replies),
+                 stations=stations)
     client = client_for(turns)
+    registry = build_registry(number, actions=skills, session_for=lambda: host, **ports, **native)
     client.max_calls = 128  # Recorded in-process transport only, including every read-only query.
-    host = start_reviewed("Offline contract fixture", registry=registry, client=client, scene_version=0,
+    from scripts.review_619_stories import instructions
+    host = start_reviewed(instructions()[number], registry=registry, client=client, scene_version=0,
                           run_id="run", task_id="task", limits=Limits(max_turns=128, max_replans=10, max_calls=128))
     native_cycle = hasattr(host, "_preflight")
 
@@ -442,7 +445,7 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
             one("finish", outcome="success", summary="Test evidence only")
             assert host.status == "completed"
         elif advice["decision"] == "clarify":
-            one("clarification", question=advice["reason"])
+            one("clarification", question=advice.get("question_text", advice["reason"]))
             if not answer:
                 break
             assert host.status == "waiting_user"
@@ -466,6 +469,9 @@ def _trace(host, trace):
     return json.dumps(dict(
         input="controlled_external_fixtures", real_robot_actions=False, native_host=True,
         scripted_client=True, physical_result="unverified", host_status=host.status,
+        instruction=host.state["instruction"],
+        decisions=[e["tool"] for e in host.audit if e["event"] == "tool_request"],
+        automatic=[e["purpose"] for e in host.audit if e["event"] == "host_call"],
         offline_only_counts={key: host.state[key] for key in ("turns", "calls_made", "model_calls", "replans")},
         trace=trace), ensure_ascii=False)
 
@@ -499,7 +505,18 @@ def test_distinct_story_routes_reach_native_finish(tmp_path, number, kwargs, cou
     assert len(host.state["verified_actions"]) == len(calls) == count
     assert host.status == "completed"
     if number == "01":
-        assert any(e["event"] == "user_reply" for e in host.audit)
+        from types import SimpleNamespace
+        from scene_memory.topagent_story import _issuer_answer
+
+        prompt = next(e for e in host.audit if e["event"] == "skill_io" and e.get("question_text"))
+        reply = next(e for e in host.audit if e["event"] == "user_reply")
+        answer = dict(prompt["question"], clarification_id=reply["clarification_id"], region_id=reply["answer"])
+        assert _issuer_answer(host, answer)
+        other = SimpleNamespace(run_id=host.run_id, task_id=host.task_id, audit=deepcopy(host.audit))
+        question = next(e for e in other.audit if e["event"] == "clarification_requested")
+        question["question"] = "Unrelated question with the same link"
+        assert not _issuer_answer(other, answer)
+        assert not _issuer_answer(host, dict(answer, task_id="other"))
         assert [name for _, name, _ in calls] == ["place_seat"] + ["place_water"]*3 + ["place_seat"]
     if number == "02":
         assert any(row["decision"] == "wait" for row in trace)
@@ -617,9 +634,6 @@ def test_native_dexhand_slot_effect_updates_the_next_story_binding(tmp_path, nat
     # The mirror starts with white on the left. The first move is to the right,
     # then blue must pass to the left of the independently confirmed middle cup.
     rows = _fixtures("02", color="white")[:5]
-    for before, after, offset in ((rows[1], rows[2], -.12), (rows[3], rows[4], .12)):
-        before["facts"]["offset_m"] = offset
-        after["facts"]["final_plan_offset_m"] = offset
     host, trace, submitted, _ = drive_story(tmp_path, "02", rows, native_slot=True, pinned=True)
     first, second = submitted
     assert first[1:] == ("dexhand_grasp", dict(object_id="brown-white-2", place="right"))

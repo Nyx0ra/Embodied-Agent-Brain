@@ -22,9 +22,11 @@ def _require(row, key):
         raise _Issue("needs_observation", key + "_unknown", key)
 
 
-def _configure(cp, state):
+def _configure(cp, state, *, party_size=3):
     ids = [cp.get(k) for k in ("sofa_id", "desk_id", "entry_id")]
-    for key, count in (("screen_ids", 2), ("seat_slots", 3), ("edge_slots", 3)):
+    if type(party_size) is not int or party_size < 1:
+        raise _Issue("blocked", "invalid_party_size")
+    for key, count in (("screen_ids", 2), ("seat_slots", party_size), ("edge_slots", party_size)):
         values = cp.get(key)
         if not isinstance(values, list) or len(values) != count:
             raise _Issue("blocked", "invalid_layout")
@@ -103,11 +105,12 @@ _FIELDS = {"seats": ["chairs", "seats_visible"], "drinks": ["drinks", "drinks_vi
 
 def _next(cp, state, view, items):
     seating = state["stage"] == "seats"
-    seats_done, water_done = len(state["seats"]) == 3, len(state["drinks"]) == 3
+    seats_done = len(state["seats"]) == len(cp["seat_slots"])
+    water_done = len(state["drinks"]) == len(cp["edge_slots"])
     if seats_done and water_done:
         return _switch(state, "entry", cp)
     if seating:
-        if len(state["seats"]) == 2 and not water_done:
+        if len(state["seats"]) == len(cp["seat_slots"]) - 1 and not water_done:
             if type(view.get("table_access_after_last")) is not bool:
                 raise _Issue("needs_observation", "last_seat_route_unknown", "table_access_after_last")
             if not view["table_access_after_last"]:

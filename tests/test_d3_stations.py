@@ -157,6 +157,9 @@ def test_host_preview_converts_exactly_once_and_never_guesses_start(scene, regis
     assert preview["packet"]["goal"]["g_x"] == pytest.approx(-.5)
     assert preview["packet"]["goal"]["g_y"] == pytest.approx(1.7)
     assert preview["packet"]["operator_confirmed"] is preview["execution_authorized"] is False
+    with pytest.raises(ValueError, match="bridge_map_mismatch"):
+        preview_station(scene, 1, 0, start=start,
+                        **dict(kwargs, bridge_status=dict(bridge_status, map_version="another-grid")))
     with pytest.raises(ValueError, match="excluded"):
         preview_station(scene, 1, 72, start=start, **kwargs)
     kwargs["registration"]["alignment"]["frames"][scene.coordinate_frame]["position_error_m"] = .2

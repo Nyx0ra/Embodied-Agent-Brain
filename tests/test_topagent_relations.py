@@ -94,6 +94,28 @@ def test_refuse_foreign_frame_embedded_in_one_review_or_receipt():
         review_relations(row)
 
 
+def test_contact_and_free_space_do_not_survive_explicitly_obscured_endpoints():
+    row = frame()
+    row["objects"]["o2"]["clipped"] = True
+    row["objects"]["o3"]["visible"] = False
+    row["objects"]["o4"]["occluded"] = True
+    result = review_relations(row)
+    assert result["relation_review"]["placement"]["o2"] == "unknown"
+    assert result["relation_review"]["layers"]["o3"]["2"] == "unknown"
+    assert result["relation_review"]["boxes"]["o4"] == "unknown"
+    assert result["inventory_scope"] == "semantic_2d_only"
+
+
+@pytest.mark.parametrize("foreign", [dict(clock_id="another"), dict(after_call_id="previous"),
+                                    dict(receipt_sha256="b" * 64), dict(independent_of_executor=False)])
+def test_single_subrecord_cannot_override_a_valid_frame_link(foreign):
+    row = dict(frame(), clock_id="current", after_call_id=None, receipt_sha256="a" * 64)
+    row["relation_evidence"]["receipt_sha256"] = row["receipt_sha256"]
+    row["relation_evidence"]["boxes"][0].update(foreign)
+    with pytest.raises(ValueError, match="Foreign"):
+        review_relations(row)
+
+
 @pytest.mark.parametrize("layer", [2, None, True])
 def test_rack_occupant_vetoes_free_even_if_its_layer_unknown(layer):
     row = frame()

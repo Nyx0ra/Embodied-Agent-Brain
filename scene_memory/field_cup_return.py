@@ -146,7 +146,8 @@ def review_web_results(responses):
     The newer UI stores carry in memory. Its result's frame is the preview
     web number. It is not a device frame, proof of grasp or proof of release.
     """
-    missing = ["action_call_link", "same_bridge_id", "control_return", "independent_post_view"]
+    missing = ["action_call_link", "same_bridge_id", "control_return", "independent_post_view",
+               "original_final_slot_plan"]
     report = dict(status="blocked", missing=missing, native_pair_completed=False,
                   control_returned=None, physical_result_verified=False)
     if not isinstance(responses, (list, tuple)) or len(responses) != 2:
@@ -164,9 +165,14 @@ def review_web_results(responses):
         if type(row.get("frame")) is not int or row["frame"] <= last:
             return dict(report, reason="web_frame_not_advanced")
         last = row["frame"]
-    if not _same(responses[1], estimated_object=False, estimated_depth=False):
+    placement = responses[1]
+    measured = _same(placement, estimated_object=False, estimated_depth=False)
+    estimated = any(placement.get(k) is True for k in ("estimated_object", "estimated_depth"))
+    if not measured:
         missing.append("measured_placement_geometry")
     return dict(report, native_pair_completed=True, hand=hand,
+                placement_geometry="estimated" if estimated else "no_estimate_reported" if measured else "unknown",
+                final_plan_verified=False,
                 web_frames=[r["frame"] for r in responses], reason="unlinked_web_results")
 
 

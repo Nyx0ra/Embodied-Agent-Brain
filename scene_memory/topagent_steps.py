@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 from .action_evidence import _id
+from .station_frame import exposure_bounds
 from .topagent_binding import binding_specs
 from .topagent_cup_step import cup_verdict, review_cup_move
 from .topagent_cycle import attach_native_returns, cycle_advice, handoff_problem, observation_cutoff, original_receipt
@@ -26,8 +27,12 @@ def _recorded(session, step, stage, call_id=None):
 def _fresh(data, previous):
     if not _matches(data, timestamp_source="exposure") or not _id(data.get("clock_id")):
         return False
-    return (not previous or _matches(previous, clock_id=data["clock_id"])
-            and previous["exposure_ns"] < data["exposure_ns"])
+    try:
+        earliest, _ = exposure_bounds(data)
+        return (not previous or _matches(previous, clock_id=data["clock_id"])
+                and exposure_bounds(previous)[1] < earliest)
+    except ValueError:
+        return False
 
 
 def _inventory(data, jpeg, inventory_for_frame):
@@ -39,7 +44,7 @@ def _inventory(data, jpeg, inventory_for_frame):
     if "pose_id" in source:
         _require(_id(source["pose_id"]), "invalid_observation_pose")
         data["pose_id"] = source["pose_id"]
-    for key in ("relation_evidence", "receipt_sha256", "evidence", "image_size", "detector_receipt"):
+    for key in ("relation_evidence", "receipt_sha256", "evidence", "image_size", "detector_receipt", "model"):
         if key in source:
             data[key] = deepcopy(source[key])
     return result
@@ -81,7 +86,7 @@ def observation_handlers(session_for, frame_for, inventory_for_frame, receipt_fo
                        and o["seq"] < ctx.target["seq"]), None)
         if not before or not _fresh(before["data"], None):
             return None, "matching_pre_action_exposure_required"
-        return original, handoff_problem(original, before_ns=before["data"]["exposure_ns"])
+        return original, handoff_problem(original, before_ns=exposure_bounds(before["data"])[1])
 
     def observe(_, ctx):
         session = session_for()
@@ -97,7 +102,8 @@ def observation_handlers(session_for, frame_for, inventory_for_frame, receipt_fo
             except (ValueError, TypeError, KeyError, OverflowError):
                 return dict(status="rejected", data=dict(reason="invalid_post_action_camera_evidence"))
             data = result["observations"][0]["data"]
-            problem = handoff_problem(original, clock_id=data.get("clock_id"), exposure_ns=data.get("exposure_ns"))
+            problem = handoff_problem(original, clock_id=data.get("clock_id"),
+                                      exposure_ns=exposure_bounds(data)[0] if _fresh(data, None) else None)
             if not _fresh(data, old["data"]) or problem:
                 return dict(status="rejected", data=dict(reason=problem or "linked_exposure_required"))
             if ctx.target["skill"] != "shelve_bowl":
@@ -221,22 +227,36 @@ def reviewed_registry(*, action, session_for, frame_for, inventory_for_frame, re
                            if o["subject"] == "world" and o["seq"] < ctx.target["seq"])
                 fields = original["result"]["data"]
                 if (not _matches(pre["data"], clock_id=fields["clock_id"])
-                        or pre["data"]["exposure_ns"] >= fields["operation_start_ns"]):
+                        or exposure_bounds(pre["data"])[1] >= fields["operation_start_ns"]):
                     problem = "matching_pre_action_exposure_required"
+                elif not _fresh(obs["data"], pre["data"]):
+                    problem = "fresh_post_action_observation_required"
+                else:
+                    problem = handoff_problem(original, clock_id=obs["data"]["clock_id"],
+                                              exposure_ns=exposure_bounds(obs["data"])[0])
         if problem:
             return dict(status="ok", conclusion="uncertain", reason=problem, evidence=[])
         try:
             bundle = effect_for(ctx) or {}
         except (LookupError, FileNotFoundError):
             bundle = {}
+        except (ValueError, TypeError, OSError, AttributeError, OverflowError) as exc:
+            reason = str(exc) if type(exc) is ValueError and str(exc).isidentifier() else "invalid_effect_record"
+            return dict(status="ok", conclusion="uncertain", reason=reason, evidence=[])
         if shelf and isinstance(bundle, tuple) and len(bundle) == 2:
             bundle = dict(effect=bundle[0], review_bytes=bundle[1])
         if not isinstance(bundle, dict):
             return dict(status="ok", conclusion="uncertain", reason="invalid_effect_record", evidence=[])
         if shelf:
             return shelf_step_verdict(ctx, receipt=original, effect=bundle.get("effect"),
-                                      review_bytes=bundle.get("review_bytes"))
+                                      review_bytes=bundle.get("review_bytes"),
+                                      field_profile=(catalog.get(SHELF) or {}).get("field_profile"),
+                                      process=bundle.get("process"))
         used = _recorded(session, ctx.step_id, "review_used", ctx.target["call_id"])
+        if "cup_before" in bundle and (not isinstance(bundle["cup_before"], dict)
+                or set(bundle["cup_before"]) != {"evidence_sha256", "goal_sha256"}
+                or not _matches(used.get("proposal"), **bundle["cup_before"])):
+            return dict(status="ok", conclusion="uncertain", reason="changed_cup_preflight", evidence=[])
         verdict = cup_verdict(ctx, proposal=used.get("proposal"), receipt=original, raw=bundle.get("raw"),
                               raw_plan=bundle.get("raw_plan"), review=bundle.get("review"))
         if verdict["conclusion"] == "success":

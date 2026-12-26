@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from .action_evidence import _id
 from .desk_placement import _vector
-from .station_frame import same_camera_service
+from .station_frame import exposure_bounds, same_camera_service
 from .topagent_cycle import cycle_advice, handoff_problem, observation_cutoff, original_receipt, stopped
 from .topagent_effect import _coral, _external
 from .topagent_protection import validate_story_protection
@@ -19,6 +19,17 @@ _FRAME = ("run_id", "task_id", "observation_call_id", "after_call_id", "image_sh
           "evidence_ref", "map_version", "clock_id", "exposure_ns", "scene_version")
 _DECISIONS = {"review_action", "observe", "wait", "clarify", "pause", "report", "complete"}
 _UNUSABLE = (ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration, OverflowError)
+
+
+class _NavigationIssue(ValueError):
+    """Keep the original failed handoff visible even if no valid new view exists."""
+
+    def __init__(self, reason, report):
+        super().__init__(reason)
+        keys = ("request_id", "controller_session", "controller_run", "transport_status",
+                "transport_reason", "blocked_at", "arrival_verified", "stop_verified",
+                "control_returned", "fresh_frame", "nav_evidence_ref")
+        self.details = {k: report[k] for k in keys if k in report}
 
 
 def _rules(number):
@@ -54,9 +65,9 @@ def _navigation(review, prev, data, stations):
              and nav["arrival_ref"] != nav["stop_ref"]
              and (not prev or nav.get("from_station") == prev["station_id"]),
              "station_arrival_and_stop_required")
-    lower = prev["data"]["exposure_ns"] if prev else -1
+    lower = exposure_bounds(prev["data"])[1] if prev else -1
     _require(type(nav.get("arrived_ns")) is int and type(nav.get("standstill_ns")) is int
-             and lower < nav["arrived_ns"] <= nav["standstill_ns"] < data["exposure_ns"],
+             and lower < nav["arrived_ns"] <= nav["standstill_ns"] < exposure_bounds(data)[0],
              "station_arrival_stop_exposure_order")
     profile = (stations or {}).get(station)
     _require(profile is not None, "registered_station_required")
@@ -82,11 +93,13 @@ def _reviewed_world(session, obs, review, previous, stations):
     observed = session.state["calls"][obs["after_call"]]
     _require(_matches(observed, status="ok", role="observe", target_call_id=obs["target_call_id"])
              and observed["settled_seq"] < obs["seq"], "unlinked_native_observation")
+    earliest = exposure_bounds(data)[0]
     if previous:
         old = previous["data"]
         _require(same_camera_service(old, data)
                  and _matches(data, **{k: old[k] for k in ("map_version", "clock_id", "camera_session", "source_id")})
-                 and all(data[k] > old[k] for k in ("exposure_ns", "device_timestamp_ms", "frame_id", "scene_version"))
+                 and earliest > exposure_bounds(old)[1]
+                 and all(data[k] > old[k] for k in ("device_timestamp_ms", "frame_id", "scene_version"))
                  and obs["seq"] > previous["seq"], "replayed_or_changed_observation_source")
     _require(_external(review) and review.get("source_kind") in ("visual_review", "rgbd", "sensor_review")
              and _matches(review, observation_id=obs["observation_id"], independent_of_executor=True,
@@ -95,10 +108,40 @@ def _reviewed_world(session, obs, review, previous, stations):
              and _external(review.get("facts"))
              and data.get("robot_station", review["station_id"]) == review["station_id"],
              "independent_same_frame_review_required")
+    capture = review.get("navigation_capture")
+    checked = None
+    change = previous and previous["station_id"] != review["station_id"]
+    if session.state.get("story_context") and (capture is not None or review.get("navigation") or change):
+        from .posnav_review import review_posnav
+
+        # A failed request can leave the robot at the old station. Do not lose
+        # that request just because the station label did not change.
+        if not isinstance(capture, dict):
+            nav = review.get("navigation") or {}
+            raise _NavigationIssue("original_navigation_capture_required",
+                                   dict(blocked_at="request", request_id=nav.get("navigation_call_id")))
+        checked = review_posnav(capture, handoff=review.get("navigation"), stations=stations,
+                                inventory=data, require_controller=True)
+        if checked.get("status") != "confirmed":
+            raise _NavigationIssue(checked.get("reason") or "navigation_receipt_and_handoff_required", checked)
+    try:
+        navigation = _navigation(review, previous, data, stations)
+    except ValueError as exc:
+        if checked:
+            raise _NavigationIssue(str(exc), dict(checked, blocked_at="story_station")) from exc
+        raise
+    arrival = previous.get("arrival") if previous else None
+    arrival_seq = previous.get("arrival_seq") if previous else None
+    if previous and previous["data"].get("pose_id") != data.get("pose_id"):
+        # A later return to the same pose ID cannot revalidate the old handoff.
+        arrival, arrival_seq = None, obs["seq"]
+    if checked:
+        arrival, arrival_seq = checked, obs["seq"]
     return dict(observation_id=obs["observation_id"], seq=obs["seq"], stage=review["stage"],
                 data=deepcopy(data), facts=deepcopy(review["facts"]), action=None,
+                arrival=arrival, arrival_seq=arrival_seq, operation_envelope=review.get("operation_envelope"),
                 source_kind=review["source_kind"], review_ref=review["review_ref"],
-                station_id=review["station_id"], navigation=_navigation(review, previous, data, stations))
+                station_id=review["station_id"], navigation=navigation)
 
 
 def _action(session, obs, before, receipt_for, checked):
@@ -110,12 +153,13 @@ def _action(session, obs, before, receipt_for, checked):
              and _matches(action.get("return_fields"), control_returned=True), "unlinked_action_input")
     original = original_receipt(session, action, receipt_for)
     data = obs["data"]
-    problem = handoff_problem(original, before_ns=before["data"]["exposure_ns"],
-                              clock_id=data["clock_id"], exposure_ns=data["exposure_ns"])
+    before_ns = exposure_bounds(before["data"])[1]
+    problem = handoff_problem(original, before_ns=before_ns, clock_id=data["clock_id"],
+                              exposure_ns=exposure_bounds(data)[0])
     if problem:
         raise ValueError(problem)
     control = original["result"]["data"]
-    _require(before["data"]["exposure_ns"] < control["operation_start_ns"]
+    _require(before_ns < control["operation_start_ns"]
              and _matches(control, **action["return_fields"]), "action_before_its_observation")
     verified = call_id in session.state["verified_actions"]
     verdict = next((event for event in reversed(session.audit)
@@ -143,7 +187,7 @@ def _action(session, obs, before, receipt_for, checked):
                 preaction_observation_id=before["observation_id"])
 
 
-def _refresh_matches(previous, row):
+def _refresh_matches(previous, row, *, number=None):
     """Corroborate the same task facts without counting preflight as another story step."""
     if (previous is None or row["navigation"] or row["stage"] != previous["stage"]
             or row["station_id"] != previous["station_id"]):
@@ -165,9 +209,13 @@ def _refresh_matches(previous, row):
 
     def normalized(frame):
         facts = deepcopy(frame["facts"])
-        history = facts.get("desk", {}).get("white_history")
-        if history and history["interval_ns"][1] == frame["data"]["exposure_ns"]:
-            history["interval_ns"][1] = "current_exposure"
+        if number == "02" and "slot_axis_m" in facts and _id(facts.get("measurement_ref")):
+            # A fresh measurement may have a new source ID. Its signed values,
+            # coordinate frame, axis and every slot still have to agree.
+            facts["measurement_ref"] = "current_slot_measurement"
+        for history in (facts.get("desk", {}).get("white_history"), facts.get("protection_history")):
+            if history and history["interval_ns"][1] == frame["data"]["exposure_ns"]:
+                history["interval_ns"][1] = "current_exposure"
 
         def ref(value):
             if isinstance(value, dict):
@@ -181,7 +229,7 @@ def _refresh_matches(previous, row):
     return normalized(previous) == normalized(row)
 
 
-def _linked_rows(session, review_for, receipt_for, checked, stations):
+def _linked_rows(session, review_for, receipt_for, checked, stations, number):
     history = [o for o in session.state["observations"] if o["subject"] == "world"]
     _require(history and history[-1]["scene_version"] == session.state["scene_version"],
              "current_observation_required")
@@ -191,7 +239,7 @@ def _linked_rows(session, review_for, receipt_for, checked, stations):
         if event["event"] == "skill_io" and event.get("stage") == "story_review_used":
             pinned.update(event["sources"])
     rows, sources = [], {}
-    seen_frames, seen_refs, nav_ids = set(), set(), set()
+    seen_frames, seen_refs, nav_ids, controller_runs = set(), set(), set(), set()
     prior, refreshes = None, {}
     used = {c["preflight"]["observation_id"] for c in session.state["calls"].values()
             if c.get("preflight") and c.get("role") == "action" and c.get("attempted")}
@@ -213,6 +261,11 @@ def _linked_rows(session, review_for, receipt_for, checked, stations):
             nav_id = row["navigation"]["navigation_call_id"]
             _require(nav_id not in nav_ids and nav_id not in session.state["calls"], "reused_navigation_record")
             nav_ids.add(nav_id)
+            if row["arrival"]:
+                identity = (row["arrival"]["controller_session"], row["arrival"]["controller_run"])
+                if identity in controller_runs:
+                    raise _NavigationIssue("reused_controller_run", dict(row["arrival"], blocked_at="controller"))
+                controller_runs.add(identity)
         if target:
             row["action"] = _action(session, obs, prior, receipt_for, checked)
             if row["action"]["skill"] == "move_slot" and row["action"]["verified"]:
@@ -229,7 +282,8 @@ def _linked_rows(session, review_for, receipt_for, checked, stations):
         sources[oid] = digest(dict(review=review, control=row["action"]["control"] if target else None))
         _require(pinned.get(oid, sources[oid]) == sources[oid], "accepted_review_changed")
         if preaction:
-            _require(not target and _refresh_matches(prior, row), "preaction_scene_changed")
+            _require(not target and _refresh_matches(prior, row, number=number),
+                     "preaction_scene_changed")
             refreshes[oid] = rows[-1]["observation_id"]
         else:
             rows.append(row)
@@ -243,9 +297,9 @@ def _issuer_answer(session, clarification):
     if not clarification:
         return True
     link = clarification.get("clarification_id")
-    if not _id(link):
+    if not _id(link) or not _matches(clarification, run_id=session.run_id, task_id=session.task_id):
         return False
-    pending = None
+    pending = question_text = None
     for event in reversed(session.audit):
         if event["event"] == "user_reply" and event.get("clarification_id") == link:
             if (event.get("source") != "issuer" or event.get("answer") != clarification.get("region_id")
@@ -253,18 +307,20 @@ def _issuer_answer(session, clarification):
                 return False
             pending = "reply"
         elif event["event"] == "clarification_requested" and event.get("clarification_id") == link:
-            if pending != "reply":
+            if pending != "reply" or event.get("source") != "model" or event.get("tool") != "clarification":
                 return False
+            question_text = event.get("question")
             pending = "question"
         elif event["event"] == "skill_io" and event.get("stage") == "story_recommendation" and pending:
             asked = event.get("question")
             return (pending == "question" and event.get("decision") == "clarify"
+                    and _id(question_text) and question_text == event.get("question_text")
                     and bool(asked) and _matches(clarification, **asked))
     return False
 
 
 def _evaluate(session, number, *, review_for, receipt_for, invalidated_seq=None, options=None,
-              checked=None, stations=None, verifying=False):
+              checked=None, stations=None, verifying=False, prepare_action=None):
     state = session.state
     verified = list(state["verified_actions"])
     base = dict(story=number, run_id=session.run_id, task_id=session.task_id,
@@ -286,6 +342,10 @@ def _evaluate(session, number, *, review_for, receipt_for, invalidated_seq=None,
         return stop(why or "action_unresolved", "report", call_id=failed["call_id"])
     try:
         rule = _rules(number)
+        if state.get("story_context"):
+            from .topagent_integration import goal_configuration
+            if goal_configuration(options) != state["story_context"]["goal"]:
+                return stop("changed_task_configuration", "pause")
         _require(not options or number == "01", "options_only_for_guest_setup")
         if options and not _issuer_answer(session, options.get("clarification")):
             return stop("linked_issuer_clarification_required", "clarify")
@@ -303,7 +363,7 @@ def _evaluate(session, number, *, review_for, receipt_for, invalidated_seq=None,
                             "verify_effect": "wait"}.get(kind, "observe")
                 return stop(step.get("missing") or step.get("reason") or kind, decision,
                             step=step, call_id=step["call_id"], resend=False)
-        rows, sources, latest, refreshes = _linked_rows(session, review_for, receipt_for, checked, stations)
+        rows, sources, latest, refreshes = _linked_rows(session, review_for, receipt_for, checked, stations, number)
         if latest["seq"] <= (invalidated_seq or 0):
             return stop("observe_after_change")
         actions = [r["action"]["call_id"] for r in rows if r["action"]]
@@ -321,7 +381,10 @@ def _evaluate(session, number, *, review_for, receipt_for, invalidated_seq=None,
                     or any(r["source_kind"] == "visual_review" or r["data"].get("relation_source") == "visual_review"
                            or (r["action"] or {}).get("skill") == "shelve_bowl" for r in rows))
         result = dict(result, **base, sources=sources, observation_id=latest["observation_id"],
+                      scene_version=latest["data"]["scene_version"],
                       assisted=assisted)
+        if number == "02" and result.get("next_skill") == "move_slot":
+            result["measurement_ref"] = latest["facts"]["measurement_ref"]
         links = result.get("protection", {}).get("observations", {})
         for fresh, prior in refreshes.items():
             if prior in links:
@@ -336,7 +399,11 @@ def _evaluate(session, number, *, review_for, receipt_for, invalidated_seq=None,
                 result.update(decision="observe", reason="native_verification_required")
                 for key in ("next_skill", "bindings", "target"):
                     result.pop(key, None)
+        if not verifying and result["decision"] == "review_action" and prepare_action:
+            return prepare_action(result, latest, invalidated_seq)
         return result
+    except _NavigationIssue as err:
+        return stop(str(err), "pause", navigation_issue=err.details, resend=False, missing=[str(err)])
     except _UNUSABLE as err:
         return stop(str(err) if type(err) is ValueError else "incomplete_story_evidence")
 

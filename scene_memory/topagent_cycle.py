@@ -153,7 +153,7 @@ def observation_cutoff(session, invalidated_seq=None):
     """
     if invalidated_seq is not None and (type(invalidated_seq) is not int or invalidated_seq < 0):
         raise ValueError("invalid_observation_cutoff")
-    limit = invalidated_seq or 0
+    limit = max(invalidated_seq or 0, session.state.get("story_restart_seq", 0))
     latest = next((o for o in reversed(session.state["observations"]) if o["subject"] == "world"), None)
     if latest is None:
         return limit

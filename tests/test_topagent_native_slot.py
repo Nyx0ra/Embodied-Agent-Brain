@@ -5,14 +5,17 @@ import json
 import pytest
 
 from scene_memory.topagent_cup_step import cup_verdict, review_cup_move
-from scene_memory.topagent_native_slot import native_slot_placement, project_slot_args
+from scene_memory.topagent_native_slot import native_slot_placement, project_slot_args, project_slot_sequence
+from scene_memory.topagent_table_story import review_table
 from scene_memory.v6_log import digest
 from test_topagent_cup_step import cup_case, cup_preflight
+from test_topagent_table_story import table_rows
 
 
 def _preflight(color="white", offset=-.12):
     session, sid, goal, evidence = cup_preflight(color)
     evidence["offset_m"] = offset
+    evidence["slot_axis_m"] = [-offset, 0., offset]
     step = session.state["steps"][0]
     args = project_slot_args(step["args"], offset)
     step.update(skill="dexhand_grasp", args=args)
@@ -72,6 +75,31 @@ def test_projects_reviewed_slot_into_native_preview(color, offset, place):
 def test_native_projection_requires_valid_measured_distance(offset):
     with pytest.raises(ValueError, match="measured_offset_required"):
         project_slot_args({"cup_id": "cup-1"}, offset)
+
+
+def test_three_move_limit_applies_to_the_native_side_route_only():
+    rows = table_rows()
+    rows[1]["facts"].update(offset_m=-.10, slot_axis_m=[.10, 0., -.10])
+    candidate = review_table(rows[:2])
+    assert candidate["decision"] == "review_action"
+    assert project_slot_args(candidate["bindings"], candidate["offset_m"])["place"] == "right"
+    with pytest.raises(ValueError, match="remaining_moves_outside_side_range"):
+        project_slot_sequence(candidate)
+    # A wider generic movement is still a valid table requirement. Here the
+    # first move is recorded from the original narrow geometry.
+    rows = table_rows()
+    rows[3]["facts"].update(offset_m=.20, slot_axis_m=[.10, 0., -.10])
+    assert review_table(rows[:4])["decision"] == "review_action"
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_native_sequence_follows_the_measured_basis_in_both_orientations(sign):
+    rows = table_rows()
+    for i, offset in zip((1, 3, 5), (-.08, .16, -.08)):
+        rows[i]["facts"].update(offset_m=sign * offset, slot_axis_m=[sign * .08, 0., -sign * .08])
+        rows[i+1]["facts"]["final_plan_offset_m"] = sign * offset
+        mapped = project_slot_sequence(review_table(rows[:i+1]))
+        assert mapped["place"] == ("left" if sign * offset > 0 else "right")
 
 
 def test_native_preflight_refuses_wrong_direction_hold_and_rewritten_goal():

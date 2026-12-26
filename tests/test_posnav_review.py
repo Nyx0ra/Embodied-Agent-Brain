@@ -5,8 +5,10 @@ from math import pi
 
 import pytest
 
+from scene_memory.operation_view import review_arrived_view
 from scene_memory.posnav_review import review_navigation_log, review_posnav
 from scene_memory.topagent_stations import review_station_view
+from scripts.review_619_stations import review_navigation_archive
 from test_operation_view import limits, CUP
 from test_topagent_observation_needs import frame, item
 
@@ -181,3 +183,180 @@ def test_controller_log_preserves_rejection_incomplete_and_local_run_scope():
     assert rejected["reason"] == "inflated" and rejected["status"] == "rejected"
     assert lost["status"] == "incomplete_trace" and bad["status"] == "invalid_trace"
     assert result["malformed_lines"] == [10] and result["execution_authorized"] is False
+
+
+@pytest.fixture
+def linked(trial):
+    """A retained caller association. The controller does not emit a host ID."""
+    cap, data = trial["capture"], trial["inventory"]
+    scope = {k: cap[k] for k in ("run_id", "task_id", "navigation_call_id", "clock_id")}
+
+    def line(event, **fields):
+        return "G1_NAV " + json.dumps(dict(run=51, event=event, **fields))
+
+    lines = [line("request", goal=list(cap["goal"].values())), line("start"),
+             line("command", pose_stamp_ns=120), line("end", reason=cap["reply"]["reason"],
+                                                     pose=cap["reply"]["pose"], pose_stamp_ns=130)]
+    log = dict(controller_session="boot-9", frame_id="navmap", map_version="map",
+               source_ref="navigation.log", lines=lines)
+    cap["controller_link"] = dict(scope, arrival_ref=cap["source_ref"], run=51, controller_session="boot-9",
+                                  source_ref="host-dispatch-2", log=log)
+    cli_capture(trial)
+    data["after_call_id"] = "object-action"
+    trial["handoff"]["observation_link"] = dict(scope, source_ref="observation-link", **{k: data[k] for k in (
+        "observation_call_id", "after_call_id", "exposure_ns", "image_sha256", "evidence_ref")})
+    return dict(trial, require_controller=True)
+
+
+@pytest.fixture
+def arrival_and_refresh(linked):
+    data = linked["inventory"]
+    data.update(robot_station="desk", pose_id="desk-pose-1")
+    data["objects"]["cup"].update(instance_id="blue-instance", identity_method="physical_marker",
+                                  identity_verified=True, identity_ref="marker-review")
+    arrival = review_posnav(**linked)
+    assert arrival["controller_verified"] and arrival["status"] == "confirmed"
+    latest = deepcopy(data)
+    new = dict(evidence_ref="coral:camera:cam:5", observation_call_id="call5", image_sha256="b"*64)
+    latest.update(new, observation_id="obs5", after_call_id=None, frame_id=5, frames=[5], exposure_ns=25,
+                  device_timestamp_ms=105., scene_version=4)
+    latest["relation_evidence"].update(new)
+    return arrival, data, latest
+
+
+def arrived(data, arrival, *, oid="cup", **options):
+    return review_arrived_view(data, skill="move_slot", object_id=oid, arrival=arrival,
+                               envelope=limits(data, oid=oid, skill="move_slot"), **options)
+
+
+def test_arrival_review_survives_a_new_camera_frame_without_rewriting_navigation(arrival_and_refresh):
+    arrival, data, latest = arrival_and_refresh
+    before = deepcopy(arrival)
+    assert arrived(data, arrival)["status"] == "host_review"
+    latest["objects"]["updated-id"] = latest["objects"].pop("cup")
+    latest["objects"]["updated-id"]["id"] = "updated-id"
+    for after_call in (None, "other-object-action"):
+        latest["after_call_id"] = after_call
+        result = arrived(latest, arrival, oid="updated-id")
+        assert result["status"] == "host_review", result
+        assert result["arrival_observation_call_id"] == data["observation_call_id"]
+        assert result["observation_call_id"] == "call5" and result["request_id"] == "nav-2"
+        assert result["target_id"] == "updated-id" and not result["allows_motion"]
+    assert arrival == before
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("station", "arrival_station_or_camera_changed"), ("map", "arrival_station_or_camera_changed"),
+    ("clock", "arrival_station_or_camera_changed"), ("pose", "same_station_base_pose_required"),
+    ("no_pose", "same_station_base_pose_required"), ("refreshed", "fresh_same_station_exposure_required"),
+    ("older", "fresh_same_station_exposure_required"), ("overlap", "fresh_same_station_exposure_required"),
+    ("nav_reused", "fresh_same_station_exposure_required"), ("controller", "controller_linked_arrival_required"),
+    ("foreign_instance", "arrival_target_identity_conflict"), ("no_identity", "unverified_instance"),
+    ("changed_original", "arrival_frame_changed"), ("changed_same_id", "arrival_target_identity_conflict"),
+])
+def test_arrival_is_not_a_blanket_clearance_for_other_views(arrival_and_refresh, change, reason):
+    arrival, original, latest = arrival_and_refresh
+    if change == "station":
+        latest["robot_station"] = "long"
+    elif change == "map":
+        latest["map_version"] = "other"
+    elif change == "clock":
+        latest["clock_id"] = "another"
+    elif change == "pose":
+        latest["pose_id"] = "manually-moved"
+    elif change == "no_pose":
+        latest.pop("pose_id")
+    elif change == "refreshed":
+        latest["scene_version"] = original["scene_version"]
+    elif change == "older":
+        latest["device_timestamp_ms"] = original["device_timestamp_ms"]
+    elif change == "overlap":
+        latest["exposure_error_ns"] = latest["exposure_ns"] - original["exposure_ns"]
+    elif change == "nav_reused":
+        latest["after_call_id"] = arrival["request_id"]
+    elif change == "controller":
+        arrival["controller_verified"] = False
+    elif change == "foreign_instance":
+        latest["objects"]["cup"]["instance_id"] = "another-cup"
+    elif change == "no_identity":
+        latest["objects"]["cup"]["identity_method"] = "tracker"
+    elif change == "changed_original":
+        latest = original
+        latest["objects"]["cup"]["bbox_xyxy"][0] += 1
+    else:
+        latest["objects"]["cup"]["color"] = "white"
+    result = arrived(latest, arrival)
+    assert result["reason"] == reason and result["status"] != "host_review", result
+    assert result["within_envelope"] is None
+
+
+def test_arrival_and_later_frame_each_need_their_own_calibrated_reach(arrival_and_refresh):
+    arrival, original, latest = arrival_and_refresh
+    stale = limits(original, skill="move_slot")
+    result = review_arrived_view(latest, skill="move_slot", object_id="cup", arrival=arrival, envelope=stale)
+    assert result["status"] == "needs_skill_evidence"
+    latest["objects"]["cup"]["bbox_xyxy"] = [450, 200, 500, 300]
+    assert arrived(latest, arrival)["reason"] == "center_outside_profile"
+    assert arrived(latest, arrival, attempts=1)["reason"] == "budget_exhausted"
+
+
+def test_rekeying_a_same_colour_replacement_cannot_reuse_arrival_identity(arrival_and_refresh):
+    arrival, _, latest = arrival_and_refresh
+    latest["objects"]["other"] = dict(latest["objects"].pop("cup"), id="other", instance_id="other-blue")
+    result = arrived(latest, arrival, oid="other")
+    assert result["reason"] == "arrival_target_identity_conflict"
+    assert result["status"] == "paused"
+
+
+def test_controller_correlation_preserves_native_action_and_plain_observe(linked):
+    data = linked["inventory"]
+    for action in ("object-action", None):
+        data["after_call_id"] = linked["handoff"]["observation_link"]["after_call_id"] = action
+        view = review_station_view(**linked, target=CUP, skill="retrieve_cup", envelope=limits(data))
+        nav = view["navigation"]
+        assert view["status"] == "host_review" and nav["status"] == "confirmed"
+        assert nav["controller_verified"] and nav["controller_run"] == 51 and nav["request_id"] == "nav-2"
+        assert nav["after_call_id"] == action and not nav["sent"] and not nav["retry_allowed"]
+    linked["capture"].pop("controller_link")
+    assert review_posnav(**linked)["reason"] == "controller_link_required"
+
+
+def test_controller_failures_and_reused_local_runs_never_upgrade_a_reply(linked):
+    log = linked["capture"]["controller_link"]["log"]
+    original = list(log["lines"])
+    for bad in (original + original, original[:-1], original + ["G1_NAV {bad"],
+                original[:-1] + [original[-1].replace("Final approach completed", "body_clearance timeout")],
+                original[:-1] + [original[-1].replace("1.02", "1.03")]):
+        log["lines"] = bad
+        nav = review_posnav(**linked)
+        assert nav["blocked_at"] == "controller" and nav["status"] == "paused"
+        assert nav["arrival_verified"] is nav["retry_allowed"] is False
+    log.update(lines=original, controller_session="old")
+    assert review_posnav(**linked)["reason"] == "same_controller_log_required"
+    log.update(controller_session="boot-9", map_version="old")
+    assert review_posnav(**linked)["reason"] == "same_controller_log_required"
+
+
+def test_last_verified_stage_survives_unknown_stop_and_stale_frame(linked):
+    linked["inventory"]["exposure_error_ns"] = 1  # lower bound coincides with handover
+    nav = review_posnav(**linked)
+    assert nav["blocked_at"] == "camera" and nav["control_returned"] and not nav["fresh_frame"]
+    linked["inventory"].pop("exposure_error_ns")
+    linked["handoff"]["observation_link"]["after_call_id"] = "foreign"
+    assert review_posnav(**linked)["reason"] == "same_call_observation_link_required"
+    del linked["handoff"]["control_events"]["receiver_accepted"]
+    nav = review_posnav(**linked)
+    assert nav["blocked_at"] == "handoff" and nav["stop_verified"] and not nav["control_returned"]
+    del linked["handoff"]["stop_events"]["StopMove"]
+    nav = review_posnav(**linked)
+    assert nav["blocked_at"] == "stop" and nav["arrival_verified"] and not nav["stop_verified"]
+    linked["handoff"]["alignment_error_m_rad"] = [.05, .01]
+    nav = review_posnav(**linked)
+    assert nav["blocked_at"] == "arrival" and not nav["arrival_verified"]
+
+
+def test_missing_navigation_archive_cannot_confirm_stop_or_arrival(tmp_path):
+    report = review_navigation_archive(tmp_path)
+    assert set(report["errors"]) == {"map", "controller"}
+    assert report["status"] == "paused" and report["reason"] == "archive_incomplete"
+    assert not report["execution_authorized"] and not report["physical_result_verified"]

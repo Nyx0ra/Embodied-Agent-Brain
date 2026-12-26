@@ -77,8 +77,16 @@ def _context(run_id, task_id, observation_call_id, scene_version, after_call_id,
     return dict(run_id=run_id, task_id=task_id, observation_call_id=observation_call_id)
 
 
+def _view_id(task_id, scene_version, namespace):
+    # Keep the original three local scene versions, including for old trials.
+    # A host may make several moves with the same task_id in a single run.
+    _require(namespace is None or _id(namespace), "invalid_fixed_view_namespace")
+    prefix = f"{task_id}:{namespace}" if namespace else task_id
+    return f"{prefix}:o{scene_version:04d}"
+
+
 def prepare_view(folder, *, run_id, task_id, observation_call_id, scene_version,
-                 after_call_id, previous=None, after_ns=None):
+                 after_call_id, previous=None, after_ns=None, namespace=None):
     """Validate a saved view and its immediate predecessor on the producer's clock.
 
     The three scene versions are 1 (before grasp), 2 (after the grasp reply),
@@ -109,17 +117,19 @@ def prepare_view(folder, *, run_id, task_id, observation_call_id, scene_version,
         data = dict(**scope, scene_version=scene_version, after_call_id=after_call_id,
                     synthetic=False, objects={})
         obs = _capture_result(data, capture, jpeg, None, None, None)["observations"][0]
-        obs.update(after_call=observation_call_id, observation_id=f"{task_id}:o{scene_version:04d}",
+        if previous:
+            _require(previous.get("namespace") == namespace, "different_fixed_view_namespace")
+        obs.update(after_call=observation_call_id, observation_id=_view_id(task_id, scene_version, namespace),
                    scene_version=scene_version, target_call_id=after_call_id)
         return dict(capture=capture, jpeg=jpeg, depth=depth, observation=obs, received_ns=_utc(capture["dexhand"]),
                     after_ns=after_ns, images=seen + (capture["sha256"],),
-                    calls=calls + (observation_call_id,))
+                    calls=calls + (observation_call_id,), **({"namespace": namespace} if namespace else {}))
     except (AttributeError, IndexError, KeyError, OSError, OverflowError, RecursionError, TypeError) as error:
         raise ValueError("invalid_fixed_capture") from error
 
 
 def capture_view(camera, folder, *, run_id, task_id, observation_call_id, scene_version,
-                 after_call_id, previous=None, after_ns=None):
+                 after_call_id, previous=None, after_ns=None, namespace=None):
     """Collect at most one pair into a new viewN. Retain partials if interrupted.
 
     The caller owns consent and approval. Do not retry an uncertain observation
@@ -148,7 +158,7 @@ def capture_view(camera, folder, *, run_id, task_id, observation_call_id, scene_
         with (folder / name).open("x", encoding="utf-8") as stream:
             json.dump(row, stream, ensure_ascii=False, allow_nan=False)
     view = prepare_view(folder, **scope, scene_version=scene_version, after_call_id=after_call_id,
-                        previous=previous, after_ns=after_ns)
+                        previous=previous, after_ns=after_ns, namespace=namespace)
     _require(view["received_ns"] <= received_by and 0 <= latest - packet["dexhand"]["stamp"] <= .25
              and (after_ns is None or start < packet["baseline_dexhand"]["stamp"]),
              "fixed_view_clock_mismatch")
@@ -186,8 +196,9 @@ def fixed_review_template(before, held, after, *, grasp, place, returned):
                                                (held, grasp["call_id"], grasp["completed_ns"]),
                                                (after, place["call_id"], returned["accepted_ns"])), 1):
         obs, cap = view["observation"], view["capture"]
-        _require(_matches(obs, subject="world", scene_version=n, target_call_id=action,
-                          observation_id=f"{scope['task_id']}:o{n:04d}",
+        _require(view.get("namespace") == before.get("namespace")
+                 and _matches(obs, subject="world", scene_version=n, target_call_id=action,
+                          observation_id=_view_id(scope["task_id"], n, before.get("namespace")),
                           after_call=cap["observation_call_id"])
                  and _matches(cap, run_id=scope["run_id"], task_id=scope["task_id"], source_kind="dexhand")
                  and _external(cap) and "before_control_return" not in cap

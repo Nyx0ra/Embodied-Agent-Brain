@@ -37,13 +37,16 @@ def _check_link(source, review):
             or not re.fullmatch("[0-9a-f]{64}", source["image_sha256"])
             or source.get("frames", [frame]) != [frame]):
         raise ValueError("Expected independent observations of this camera frame")
-    for row in (source, review, *source["objects"].values(),
+    for row in (source, review, *source["objects"].values(), *source.get("evidence", {}).values(),
                 *review.get("support", []), *review.get("layers", []), *review.get("boxes", [])):
-        if (any(row.get(k) for k in ("synthetic", "simulated", "archived", "preview_only"))
-                or row.get("source_kind") in ("map", "synthetic", "simulated", "manual_reference")
+        if (not isinstance(row, dict) or row.get("independent_of_executor", True) is not True
+                or any(row.get(k) for k in ("synthetic", "simulated", "archived", "preview_only"))
+                or row.get("source_kind") in ("map", "synthetic", "simulated", "manual_reference", "executor")
                 or row.get("source_kind") in CAMERA_KINDS and camera_source(row) != camera_source(source)
                 or any(k in row and not _matches(source, **{k: row[k]}) for k in
-                       (*_FRAME, "scene_version", "camera_session", "frame_id", "source_id", "web_frame_id"))):
+                       (*_FRAME, "scene_version", "camera_session", "frame_id", "source_id", "web_frame_id",
+                        "after_call_id", "map_version", "clock_id", "timestamp_source", "exposure_ns",
+                        "exposure_error_ns", "device_timestamp_ms", "receipt_sha256"))):
             raise ValueError("Foreign or archived relation evidence")
 
 
@@ -87,12 +90,17 @@ def _index(rows, key, objects, noun=None):
     return indexed
 
 
-def _occupancy(row, boundary, blocked):
+def _obstructed(*records):
+    return any(r.get("visible", True) is not True or r.get("occluded", False) is not False
+               or r.get("clipped", False) is not False for r in records)
+
+
+def _occupancy(row, boundary, blocked, container):
     occupancy = row.get("occupancy")
     if occupancy == "free" and blocked:
         return "conflict"
     if (row.get(boundary) is not True or row.get("fully_visible") is not True
-            or row.get("occluded") or occupancy not in ("free", "occupied")):
+            or _obstructed(row, container) or occupancy not in ("free", "occupied")):
         return "unknown"
     return occupancy
 
@@ -119,7 +127,7 @@ def _placement(oid, item, objects, evidence, support, parent):
             or parent not in (None, table)):
         return "conflict"
     if (support.get("direct") is not True or support.get("contact_visible") is not True
-            or support.get("occluded") or row.get("occluded")):
+            or _obstructed(support, row, item, objects[table])):
         return "unknown"
     return "direct"
 
@@ -201,7 +209,7 @@ def review_relations(source):
     for (rack, layer), row in layers.items():
         blocked = any(type(o.get("layer")) is not int or o["layer"] < 1 or o["layer"] == layer
                       for o in children.get(rack, []))
-        state = _occupancy(row, "boundaries_visible", blocked)
+        state = _occupancy(row, "boundaries_visible", blocked, objects[rack])
         shelf.setdefault(rack, {})[str(layer)] = state
         if state == "free":
             objects[rack].setdefault("free_layers", []).append(layer)
@@ -209,7 +217,7 @@ def review_relations(source):
     for box, row in boxes.items():
         item = objects[box]
         blocked = unresolved_inside or item.get("has_items") or item.get("contents") or children.get(box)
-        state = _occupancy(row, "bottom_visible", blocked)
+        state = _occupancy(row, "bottom_visible", blocked, item)
         contents[box] = state
         if state in ("occupied", "free"):
             item["has_items"] = state == "occupied"

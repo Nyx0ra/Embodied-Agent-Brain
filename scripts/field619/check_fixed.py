@@ -58,17 +58,38 @@ def read_station():
                 sent=False, allows_motion=False, execution_authorized=False, physical_result_verified=False)
 
 
-def open_trial(folder, *, run_id, task_id, hand, operator):
+def open_trial(folder, *, run_id, task_id, hand, operator, live=False):
     """For the separately authorized host. Construction does not capture."""
     root = Path.home() / "robot"
     source_check(root)
     dex = root / "grasp"
     if (dex / ".camera.sock").is_symlink():
         raise ValueError("redirected_camera_socket")
-    camera = FieldCamera(folder, "C", socket_path=dex / ".camera.sock")
+    if live:
+        from .fixed_session import SelectedCamera
+        camera = SelectedCamera(folder, "C", socket_path=dex / ".camera.sock")
+    else:
+        camera = FieldCamera(folder, "C", socket_path=dex / ".camera.sock")
     return FixedTrial(folder, run_id=run_id, task_id=task_id, operator=operator,
                       hand=hand, clock_id=workstation_clock_id(), snapshot=read_snapshot,
-                      dex_root=dex, camera=camera)
+                      dex_root=dex, camera=camera, live=live)
+
+
+def open_transfer(root, *, parent, hand, operator, method="auto"):
+    """Create one attachment for an already-approved host call. No acquisition."""
+    from scene_memory.fixed_transfer import FixedTransfer
+    from .fixed_session import SelectedCamera, current_ownership
+
+    installation = Path.home() / "robot"
+    source_check(installation)
+    dex = installation / "grasp"
+    socket = dex / ".camera.sock"
+    if socket.is_symlink():
+        raise ValueError("redirected_camera_socket")
+    return FixedTransfer(root, parent=parent, hand=hand, operator=operator, method=method,
+                         clock_id=workstation_clock_id(), snapshot=read_snapshot, dex_root=dex,
+                         camera=lambda folder: SelectedCamera(folder, "C", socket_path=socket),
+                         ownership_reader=current_ownership)
 
 
 def main(argv=None):

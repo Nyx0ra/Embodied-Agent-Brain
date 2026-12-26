@@ -102,10 +102,15 @@ class FieldCamera:
     def source(self):
         return self.log.source
 
+    def _dexhand_pair(self, on_event):
+        depth = []
+        meta, jpeg = capture_dexhand_frame(self.address, timeout=5, on_event=on_event, on_depth=depth.append)
+        return meta, jpeg, depth
+
     def _read(self, *, on_event, folder=None):
         depth = []
         if self.source == "dexhand":
-            meta, jpeg = capture_dexhand_frame(self.address, timeout=5, on_event=on_event, on_depth=depth.append)
+            meta, jpeg, depth = self._dexhand_pair(on_event)
             validate_dexhand_metadata(meta)
             if (len(depth) != 1 or len(depth[0]) != meta["dexhand"]["png"]
                     or len(jpeg) != meta["dexhand"]["jpg"] or sha256(depth[0]).hexdigest() != meta["depth_sha256"]):

@@ -146,11 +146,14 @@ def web_rows():
 def test_new_web_results_are_diagnostics_not_native_call_or_handback_proof():
     result = cup.review_web_results(web_rows())
     assert result["native_pair_completed"] and result["web_frames"] == [801, 843]
+    assert result["placement_geometry"] == "no_estimate_reported"
+    assert not result["final_plan_verified"] and "original_final_slot_plan" in result["missing"]
     assert result["status"] == "blocked" and result["control_returned"] is None
     assert result["physical_result_verified"] is False and "action_call_link" in result["missing"]
     rows = web_rows()
     rows[1]["estimated_object"] = True
     assert "measured_placement_geometry" in cup.review_web_results(rows)["missing"]
+    assert cup.review_web_results(rows)["placement_geometry"] == "estimated"
 
 
 @pytest.mark.parametrize("key,value", [

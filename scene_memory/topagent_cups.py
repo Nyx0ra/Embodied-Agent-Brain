@@ -13,7 +13,8 @@ from .desk_placement import _number, _vector
 from .station_frame import same_camera_service
 from .topagent_effect import _coral, _external, _latest_frame
 from .topagent_memory import _cups as slot_view, _station_view, _visible, review_action
-from .topagent_native_slot import NATIVE_SLOT_SKILL, project_slot_args
+from .topagent_native_slot import (NATIVE_SLOT_SKILL, estimated_slot_geometry,
+                                   project_slot_args, source_cup_conflict, terminal_cup_conflict)
 from .v6_chains import _cups, _swap_step
 from .v6_log import _matches, _require, digest
 
@@ -78,6 +79,8 @@ def _linked(obs, evidence, run, task):
 def _placement(evidence):
     # In DexHand.geometry.landings the signed offset is along B[:, 1].
     # Screen left/right and slot indices do not determine the sign.
+    # Here move_slot denotes one DexHand side placement, including the
+    # legacy spelling. The generic table story has no 6–16 cm limit.
     if (evidence.get("same_surface") is not True or evidence.get("axis_verified") is not True
             or evidence.get("destination_free") is not True or evidence.get("path_clear") is not True):
         return _review("check_landing_and_path")
@@ -152,6 +155,13 @@ def review_cup_step(session, step_id, goal, evidence, *, invalidated_seq=None,
             return _review("rebind_cup")
         if intent == "move_slot":
             src, dst = (goal["parameters"][k] for k in ("src", "dst"))
+            surface = data["objects"][table]
+            if any(row.get("in_use", False) is not False for row in (surface, evidence)):
+                return _review("wait_for_table")
+            if source_cup_conflict(item, evidence):
+                return _review("check_source_and_empty_cup")
+            if estimated_slot_geometry(item, surface, evidence):
+                return _review("measured_slot_geometry_required")
             reference = _cups(evidence.get("reference_slots"), slots=True)
             demo = _cups(evidence.get("demo_slots"), slots=True)
             if (not reference or reference[1] is not None or not demo or demo[src] != color
@@ -201,17 +211,22 @@ def dexhand_result(raw):
     if accepted is True and status == "waiting_grip_commanded":
         return _review("inspect_grip", attempts=len(attempts))
     if accepted is True and status == "side_release_commanded":
+        final = attempts[-1]
+        if (estimated_slot_geometry(result, final, final["check"])
+                or "attempt" in final and not _matches(final, attempt=len(attempts))):
+            return _review("resolve_original_call")
         return _review("inspect_placement", attempts=len(attempts))
     return _review("resolve_original_call")
 
 
-def matching_plan(proposal, raw_plan):
+def matching_plan(proposal, raw_plan, *, attempt=None, reported=()):
     """Compare final attempt plan.json to a measured offset in the planner's own basis."""
     try:
         plan = strict_json(raw_plan)
         place = proposal["place"]
         shift = plan["shift"]
         if (not _matches(proposal, decision="review_plan") or not _matches(plan, finish=place)
+                or attempt is not None and "attempt" in plan and not _matches(plan, attempt=attempt)
                 or not _vector(shift, 3)):
             return False
         if place == "hold":
@@ -223,9 +238,13 @@ def matching_plan(proposal, raw_plan):
             return False
         axis = [v[1] for v in basis]
         signed = cm / 100 if place == "left" else -cm / 100
-        return (isclose(dist(axis, [0, 0, 0]), 1, abs_tol=1e-6)
+        return (not estimated_slot_geometry(plan, plan["object"], *reported)
+                and all("final_plan_offset_m" not in row or
+                        _number(row["final_plan_offset_m"]) and abs(row["final_plan_offset_m"] - signed) <= 1e-6
+                        for row in (plan, *reported))
+                and isclose(dist(axis, [0, 0, 0]), 1, abs_tol=1e-6)
                 and dist(shift, [signed*x for x in axis]) < 1e-6)
-    except (ValueError, KeyError, TypeError, OverflowError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return False
 
 
@@ -262,7 +281,8 @@ def review_cup_outcome(ctx, proposal, receipt, raw, review, *, raw_plan):
         hold = proposal["place"] == "hold"
         if signal["decision"] != ("inspect_grip" if hold else "inspect_placement"):
             return signal if signal["decision"] == "inspect_failed_lift" else unknown
-        if not matching_plan(proposal, raw_plan):
+        if not matching_plan(proposal, raw_plan, attempt=signal["attempts"],
+                             reported=(receipt["result"]["data"], review or {})):
             return _review("inspect_final_plan")
         obs = _latest_frame(ctx)
         before = next(o for o in reversed(ctx.observations)
@@ -276,6 +296,12 @@ def review_cup_outcome(ctx, proposal, receipt, raw, review, *, raw_plan):
             return _review("needs_independent_review")
         if hold:
             return _review("grip_supported_only" if review.get("grip_visible") is True else "inspect_grip")
+        if action["skill"] in ("move_slot", NATIVE_SLOT_SKILL):
+            source = before["data"]["objects"][proposal["object_id"]]
+            placed = obs["data"]["objects"].get(review.get("object_id"), {})
+            if (source_cup_conflict(source) or terminal_cup_conflict(review, placed)
+                    or estimated_slot_geometry(source, placed)):
+                return _review("needs_independent_review")
         if not _matches(review, destination_matched=True, released=True, stable=True, hand_clear=True):
             return _review("inspect_placement")
         return _review("placement_supported", instance_id=proposal["instance_id"], call_id=call)

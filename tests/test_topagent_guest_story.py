@@ -47,6 +47,7 @@ def _chairs(row, count):
 def _drinks(row, count, drink_kind):
     return [_prop(row, f"bottle-{i}", "water bottle" if drink_kind == "water_bottle" else "cup",
                   kind=drink_kind, potable_verified=True, contents_ref=f"label-{i}", upright=True, stable=True,
+                  sealed=True, empty=False,
                   slot=f"edge-{i}" if i <= count else "supply", region_id="seat-side") for i in range(1, 4)]
 
 
@@ -92,6 +93,15 @@ def guest_rows(*, clarify=False, drink_kind="water_bottle"):
     entry["facts"].update(chairs=_chairs(entry, 3), drinks=_drinks(entry, 3, drink_kind), seats_visible=True,
                           drinks_visible=True, protected_stationary=True, center_clear=True, entry_clear=True)
     rows.append(entry)
+    seats = {}
+    for row in rows:
+        facts = row["facts"]
+        if "chairs" in facts:
+            facts["screens"] = [_prop(row, uid, "monitor")
+                                for uid in from_sofa["facts"]["layout"]["screen_ids"]]
+            seats = {c["slot"]: c["id"] for c in facts["chairs"] if c["slot"] != "staging"}
+        facts["route"] = dict(observation_id=row["observation_id"], station_id=row["station_id"],
+                              source_ref=f"aisle-{row['seq']}", seats=seats)
     return rows
 
 
@@ -157,3 +167,79 @@ def test_cup_substitution_is_explicit_configuration():
     assert review_guest(rows)["reason"] == "guest_goal_configuration_conflict"
     result = review_guest(rows, drink_kind="cup")
     assert result["decision"] == "complete" and result["substitution"] is True
+
+
+def test_changed_seating_requires_a_new_route_but_keeps_the_placed_chair():
+    rows = guest_rows()
+    rows[1]["facts"]["route"] = rows[0]["facts"]["route"]
+    report = review_guest(rows[:2])
+    assert report["decision"] == "observe" and report["confirmed"] == ["chair-two"]
+    assert report["reason"] == "recheck_route_for_current_seating"
+    rows = guest_rows()
+    rows[1]["facts"]["table_access_after_last"] = True
+    assert review_guest(rows[:2])["target"] == "chair-3"
+    rows = guest_rows()
+    rows[-1]["facts"]["screens"][1]["id"] = "other-screen"
+    assert review_guest(rows)["reason"] == "different_screen_reference"
+
+
+@pytest.mark.parametrize("change", [dict(sealed=False), dict(empty=True)])
+def test_empty_or_open_bottle_never_counts_as_drinking_water(change):
+    rows = guest_rows()
+    rows[2]["facts"]["drinks"][0].update(change)
+    assert review_guest(rows[:3])["reason"] == "insufficient_confirmed_drinks"
+    rows = guest_rows()
+    rows[-1]["facts"]["drinks"][0].update(change)
+    assert review_guest(rows)["reason"] == "water_contents_unverified"
+
+
+def test_configured_seat_side_is_rechecked_against_each_view():
+    rows = guest_rows()
+    for row in rows:
+        facts = row["facts"]
+        if "water_region" in facts:
+            facts["water_region"] = "east"
+        for item in facts.get("drinks", []):
+            item["region_id"] = "east"
+        if row.get("action") and row["action"]["skill"] == "place_water":
+            row["action"]["args"]["region"] = "east"
+    assert review_guest(rows[:3])["bindings"]["region"] == "east"
+    assert review_guest(rows, layout=rows[0]["facts"]["layout"])["decision"] == "complete"
+
+
+def test_current_occupancy_hands_and_identity_veto_conflicting_reviews():
+    rows = guest_rows()
+    chair = rows[0]["facts"]["chairs"][1]
+    obj = rows[0]["data"]["objects"][chair["object_id"]]
+    obj["empty"] = False
+    assert review_guest(rows[:1])["reason"] == "guest_object_facts_conflict"
+    obj.pop("empty")
+    rows[2]["data"]["held"] = "another_item"
+    assert review_guest(rows[:3])["reason"] == "guest_hands_occupied"
+    rows[2]["data"]["held"] = None
+    rows[-1]["facts"]["chairs"][0]["identity_verified"] = False
+    assert review_guest(rows)["reason"] == "object_identity_unresolved"
+    rows[-1]["facts"]["chairs"][0]["identity_verified"] = True
+    rows[-1]["facts"]["screens"][0]["archived"] = True
+    assert review_guest(rows)["decision"] == "observe"
+
+
+def test_fewer_visible_slots_alone_never_reduces_the_original_count():
+    rows = guest_rows()
+    for row in rows:
+        facts = row["facts"]
+        for field in ("chairs", "drinks"):
+            if field in facts:
+                facts[field] = facts[field][:2]
+        for field in ("seat_slots", "edge_slots"):
+            if "layout" in facts:
+                facts["layout"][field].pop()
+        if "free_edge_slots" in facts:
+            facts["free_edge_slots"] = [s for s in facts["free_edge_slots"] if s != "edge-3"]
+        facts["route"]["seats"].pop("seat-3", None)
+    sample = [*rows[:5], rows[-1]]
+    sample[0]["facts"]["table_access_after_last"] = True
+    sample[-1]["navigation"]["from_station"] = "brown"
+    assert review_guest(sample)["reason"] == "invalid_layout"
+    variant = review_guest(sample, party_size=2)
+    assert variant["decision"] == "complete" and len(variant["confirmed"]) == 3, variant

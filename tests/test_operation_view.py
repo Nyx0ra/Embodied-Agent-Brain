@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from scene_memory.field_rack_review import review_rack_frame
-from scene_memory.operation_view import review_operation_view
+from scene_memory.operation_view import review_operation_view, review_stationary_view
 from scene_memory.topagent_skills import SHELF
 from test_field_rack_review import camera_pair, fake, host_case, view
 from test_topagent_observation_needs import frame, item, shelf_frame
@@ -58,6 +58,44 @@ def test_current_target_only_goes_to_host(cup):
     assert check(cup, envelope=None)["status"] == "needs_skill_evidence"
 
 
+@pytest.mark.parametrize("skill,noun", [("move_slot", "cup"), ("move_box", "box"), ("stage_blue", "cup")])
+def test_fixed_opening_checks_range_without_a_navigation_claim(cup, skill, noun):
+    cup.update(robot_station="desk", timestamp_source="exposure", exposure_ns=180, clock_id="steady",
+               after_call_id=None)
+    cup["objects"]["cup"]["noun"] = noun
+    profile = limits(cup, skill=skill)
+    args = dict(skill=skill, object_id="cup", envelope=profile)
+    result = review_stationary_view(cup, **args)
+    assert result["status"] == "host_review" and result["station_id"] == "desk"
+    assert "request_id" not in result and "navigation" not in result
+    assert not result["allows_motion"] and not result["execution_authorized"]
+    profile["measurement"]["estimated_depth"] = True
+    assert review_stationary_view(cup, **args)["status"] == "needs_skill_evidence"
+    del profile["measurement"]["estimated_depth"]
+    profile["measurement"]["depth_m"] = 2.
+    result = review_stationary_view(cup, **args)
+    assert result["status"] == "reselect_station" and result["reason"] == "depth_outside_profile"
+    assert review_stationary_view(cup, **args, attempts=1)["reason"] == "budget_exhausted"
+    profile["measurement"]["observation_call_id"] = "stale"
+    assert review_stationary_view(cup, **args)["status"] == "needs_skill_evidence"
+    cup["timestamp_source"] = "received"
+    assert review_stationary_view(cup, **args)["reason"] == "current_station_exposure_required"
+
+
+def test_fixed_station_cannot_choose_another_cup_or_claim_a_shelf_layer(cup):
+    cup.update(robot_station="desk", timestamp_source="exposure", exposure_ns=180, clock_id="steady",
+               after_call_id=None)
+    args = dict(skill="retrieve_cup", object_id="other", envelope=limits(cup))
+    assert review_stationary_view(cup, **args)["reason"] == "bound_target_not_observed"
+    shelf = dict(shelf_frame(), robot_station="shelf", timestamp_source="exposure", clock_id="steady",
+                 exposure_ns=300, after_call_id=None, image_size=[640, 480])
+    shelf["objects"]["bowl"]["bbox_xyxy"] = [280, 220, 320, 280]
+    args = dict(skill="shelve_bowl", object_id="bowl", envelope=limits(shelf, "bowl", "shelve_bowl"))
+    assert review_stationary_view(shelf, **args)["status"] == "host_review"
+    shelf["relation_evidence"].pop("layers")
+    assert review_stationary_view(shelf, **args)["status"] == "needs_observation"
+
+
 @pytest.mark.parametrize("change", [
     dict(status="completed"), dict(arrival_verified=False), dict(stop_verified=1),
     dict(control_returned=False), dict(execution_authorized=True), dict(request_id=""),
@@ -107,6 +145,9 @@ def test_unlinked_camera_or_action_record_cannot_trigger_reposition(cup):
     cup["objects"]["cup"]["camera_session"] = "previous"
     assert check(cup)["visible"] is None
     cup["objects"]["cup"].pop("camera_session")
+    cup["objects"]["cup"]["archived"] = True
+    assert check(cup)["visible"] is None
+    cup["objects"]["cup"].pop("archived")
     cup["objects"]["cup"]["visible"] = None
     assert check(cup)["visible"] is None
 
@@ -144,6 +185,7 @@ def test_viewpoint_and_partial_detection(cup):
     (dict(calibration_ref="other"), True), (dict(object_id="other"), True),
     (dict(image_sha256="f" * 64), True), (dict(receipt_sha256="d" * 64), True),
     (dict(depth_unit="cm"), True), (dict(camera_session="old"), True),
+    (dict(map_version="prior-map"), True), (dict(clock_id="another-device"), True),
 ])
 def test_only_calibrated_current_measurements(cup, change, measured):
     profile = limits(cup)

@@ -89,6 +89,8 @@ def test_control_gate(sample, field, value):
     ("receipt", "scene_version", 2), ("receipt", "run_id", "other"), ("receipt", "call_id", "other"),
     ("obs", "target_call_id", "other"), ("obs", "scene_version", 1), ("obs", "seq", 2),
     ("data", "synthetic", True), ("data", "archived", True), ("data", "map_version", "map-B"),
+    ("data", "before_control_return", True), ("view", "source_kind", "executor"),
+    ("scope", "independent_of_executor", False),
     ("data", "map_version", None), ("data", "image_sha256", "e"*64), ("data", "after_call_id", "other"),
     ("data", "device_timestamp_ms", 1200), ("data", "camera_session", "other"), ("data", "frame_id", 42),
     ("before", "device_timestamp_ms", float("nan")),

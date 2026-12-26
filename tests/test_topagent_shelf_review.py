@@ -20,7 +20,7 @@ from test_shelf_placement import detect, image
 
 
 def shelf_bundle(tmp_path, *, run_id="run", task_id="task", call_id="action", bowl_id="b", rack_id="r",
-                 map_version="map-A", fault=None, offset_ns=0, clock="fixture-clock"):
+                 map_version="map-A", fault=None, offset_ns=0, clock="fixture-clock", profile=None):
     """An actual ShelfBowlEffect result, using generated images and no camera or executor."""
     memory = Memory(tmp_path)
     chain = replace(CHAIN, item_id=bowl_id, zone_id=rack_id, scene_version=map_version)
@@ -44,6 +44,8 @@ def shelf_bundle(tmp_path, *, run_id="run", task_id="task", call_id="action", bo
     view = dict(level=2, level_basis="fixture from bottom", scene_version=map_version,
                 width=640, height=480, bbox_xyxy=scaled([25, 42, 146, 87]), zone_id=rack_id,
                 camera_session=camera_session, source_ref="fixture-view")
+    if profile:
+        view.update(level_basis=profile["level_basis"], layer_count=profile["layer_count"])
     times = [1_500_000_000, 2_250_000_000, 2_750_000_000, 3_250_000_000]
     if fault == "first_gap":
         times[1:] = [value + 1_000_000_000 for value in times[1:]]
@@ -192,3 +194,88 @@ def test_pre_action_image_cannot_be_retimed_as_grasp(same_call):
     ctx.observations[0]["data"]["image_sha256"] = review["observations"][0]["detection"]["image_sha256"]
     result = shelf_step_verdict(ctx, receipt=receipt, effect=bundle.effect, review_bytes=bundle.review_bytes)
     assert result["reason"] == "pre_action_frame_reused_for_shelf_review" and result["conclusion"] == "uncertain"
+
+
+@pytest.fixture
+def field_call(tmp_path):
+    from test_field_shared_shelf import field_profile
+    from test_topagent_steps import _events
+
+    profile = field_profile()
+    bundle = shelf_bundle(tmp_path, profile=profile)
+    ctx, receipt = _host_inputs(bundle)
+    ctx.observations[0]["data"]["exposure_ns"] = 950_000_000
+    data = receipt["result"]["data"]
+    data["control_events"] = _events("action", data)
+    loaded = dict(profile["station"]["weights"][0], call_id="action", source_ref="loaded-adapter")
+    process = dict(run_id="run", task_id="task", call_id="action", step_id="s1", before="world1", after="world2",
+                   source_ref="observed-motion", independent_of_executor=True, clock_id=data["clock_id"],
+                   layer=2, contact_ns=1_600_000_000, release_ns=1_700_000_000, withdraw_ns=1_800_000_000,
+                   loaded_adapter=loaded, **{k: profile[k] for k in ("bowl_instance_id", "rack_instance_id",
+                                            "station_id", "layer_count", "level_basis")})
+    return dict(ctx=ctx, receipt=receipt, effect=bundle.effect, review_bytes=bundle.review_bytes,
+                field_profile=profile, process=process)
+
+
+def test_field_shelf_verification_requires_the_bound_grip_process_and_terminal_window(field_call):
+    result = shelf_step_verdict(**field_call)
+    assert result == dict(status="ok", conclusion="success", reason="independent_fixed_view_shelf_review",
+                          evidence=["world2"])
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("absent", "same_call_shelf_process_required"),
+    ("call", "same_call_shelf_process_required"), ("prior", "same_call_shelf_process_required"),
+    ("executor", "same_call_shelf_process_required"), ("bowl", "same_call_shelf_process_required"),
+    ("old_layer", "shelf_layer_convention_conflict"), ("count", "shelf_layer_convention_conflict"),
+    ("loaded_weight", "same_call_shelf_adapter_required"), ("loaded_call", "same_call_shelf_adapter_required"),
+    ("missing_loaded_call", "same_call_shelf_adapter_required"),
+    ("before_overlap", "control_acceptance_required"),
+    ("terminal_overlap", "post_settle_exposure_required"),
+    ("short_uncertain_window", "insufficient_continuous_terminal_exposures"),
+    ("contact", "shelf_contact_release_withdrawal_required"),
+    ("release", "shelf_contact_release_withdrawal_required"),
+    ("withdraw", "shelf_contact_release_withdrawal_required"),
+    ("before_clock", "linked_shelf_pre_action_exposure_required"),
+    ("control", "receiver_acceptance_required"),
+])
+def test_static_shelf_success_cannot_replace_the_actual_process(field_call, change, reason):
+    process = field_call["process"]
+    if change == "absent":
+        field_call["process"] = None
+    elif change == "call":
+        process["call_id"] = "previous-attempt"
+    elif change == "prior":
+        process["before"] = "opening"
+    elif change == "executor":
+        process["source_kind"] = "executor"
+    elif change == "bowl":
+        process["bowl_instance_id"] = "other-bowl"
+    elif change == "old_layer":
+        field_call["field_profile"]["level_basis"] = "bottom_up"
+    elif change == "count":
+        field_call["field_profile"]["layer_count"] = 3
+    elif change == "loaded_weight":
+        process["loaded_adapter"]["weight_sha256"] = "f"*64
+    elif change == "loaded_call":
+        process["loaded_adapter"]["call_id"] = "different-call"
+    elif change == "missing_loaded_call":
+        process["loaded_adapter"].pop("call_id")
+    elif change == "before_overlap":
+        field_call["ctx"].observations[0]["data"]["exposure_error_ns"] = 50_000_000
+    elif change == "terminal_overlap":
+        field_call["ctx"].observations[-1]["data"]["exposure_error_ns"] = 100_000_000
+    elif change == "short_uncertain_window":
+        field_call["ctx"].observations[-1]["data"]["exposure_error_ns"] = 1
+    elif change == "contact":
+        process["contact_ns"] = 1_000_000_000
+    elif change == "release":
+        process["release_ns"] = process["contact_ns"]
+    elif change == "withdraw":
+        process["withdraw_ns"] = 2_500_000_000
+    elif change == "before_clock":
+        field_call["ctx"].observations[0]["data"]["clock_id"] = "another"
+    else:
+        field_call["receipt"]["result"]["data"]["control_events"].pop("receiver_accepted")
+    assert shelf_step_verdict(**field_call) == dict(status="ok", conclusion="uncertain", reason=reason,
+                                                    evidence=[])

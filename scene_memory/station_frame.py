@@ -7,6 +7,15 @@ from io import BytesIO
 from math import isfinite
 
 
+def exposure_bounds(data):
+    """Bounds in the calibrated common clock, never a camera receipt time."""
+    stamp = data.get("exposure_ns")
+    error = data.get("exposure_error_ns", 0)
+    if type(stamp) is not int or type(error) is not int or not 0 <= error <= stamp:
+        raise ValueError("invalid_exposure_interval")
+    return stamp - error, stamp + error
+
+
 def validate_rgb_image(data: bytes, media_type: str) -> tuple[int, int]:
     """Decode one JPEG or PNG and require its content to match its declared type."""
     from PIL import Image
