@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scene_memory import SceneMemory
+from scene_memory.topagent_entry import client_for
 from scene_memory.cup_memory_trial import choose, remember
 from scene_memory.topagent_binding import binding_specs
 
@@ -18,19 +19,6 @@ from scene_memory.topagent_binding import binding_specs
 def require(test, detail):
     if not test:
         raise ValueError(detail)
-
-
-def client_for(turns):
-    from agent_v1.llm import ChatClient
-
-    def recorded(url, headers, body, timeout):
-        name, args = turns.popleft()
-        call = dict(id=f"replay_{len(json.loads(body)['messages'])}", type="function",
-                    function=dict(name=name, arguments=json.dumps(args)))
-        message = dict(role="assistant", content=None, tool_calls=[call])
-        return 200, json.dumps(dict(choices=[dict(message=message, finish_reason="tool_calls")])).encode()
-
-    return ChatClient(transport=recorded, environ={}, max_calls=40)
 
 
 def replay_report(path, reference):

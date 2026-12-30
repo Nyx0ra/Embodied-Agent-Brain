@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from core.structured_output import strict_json
 
 from .action_evidence import _id
-from .dexhand_camera import _images, dexhand_pair_advanced
+from .dexhand_camera import _images, capture_dexhand_frame, dexhand_pair_advanced
 from .field_cup_return import _read
 from .station_frame import normalize_initial_coral_frame
 from .topagent_effect import _external
@@ -106,9 +106,9 @@ def prepare_view(folder, *, run_id, task_id, observation_call_id, scene_version,
                  and "before_control_return" not in capture and "depth_file" in capture
                  and (folder / "camera.json").is_file(), "unlinked_fixed_capture")
         # Also checks the original sensor headers, hashes, sizes and depth path.
-        validate_saved_capture(folder, capture, jpeg)
-        depth = _read(folder, capture["depth_file"])
-        _require(sha256(depth).hexdigest() == capture["depth_sha256"], "invalid_paired_depth")
+        paired = []
+        validate_saved_capture(folder, capture, jpeg, on_depth=paired.append)
+        depth, = paired
         _images(jpeg, depth)
         _check_window(capture, previous, after_ns)
         seen, calls = (), ()
@@ -175,6 +175,72 @@ def _check_action(receipt, name, view, scope):
                           web_frame_id=view["capture"]["web_frame_id"])
              and type(receipt.get("completed_ns")) is int and view["received_ns"] < receipt["completed_ns"],
              "unlinked_" + name + "_receipt")
+
+
+def _placement_scope(held, place):
+    """Bind the optional interim photo to the original place, never to a new host observation."""
+    data = held["observation"]["data"]
+    scope = dict(run_id=data["run_id"], task_id=data["task_id"], hand=place["hand"])
+    _check_action(place, "place", held, scope)
+    _require(_matches(place, estimated_object=False, estimated_depth=False)
+             and held["observation"]["scene_version"] == 2, "unconfirmed_placement")
+    return dict(**scope, call_id=place["call_id"], invocation_ref=place["invocation_ref"],
+                place_sha256=digest(place), before_control_return=True, physical_result_verified=False)
+
+
+def capture_placement_photo(camera, *, held, place, check):
+    """Optional one-shot evidence between the place reply and handback. Never consume view3."""
+    scope = _placement_scope(held, place)
+    _require(camera.source == "dexhand" and not camera.folder.is_symlink()
+             and callable(check) and not Path(camera.address).is_symlink(), "invalid_placement_camera")
+    folder = camera.folder / "placement-photo"
+    folder.mkdir(mode=0o700)
+    start = monotonic()
+    _require(place["completed_ns"] <= time_ns(), "future_receipt")
+    sleep(.26)  # Drain the same cache as capture_view, then recheck the active window.
+    _require(check() is True, "placement_window_inactive")
+    depth = []
+    raw, jpeg = capture_dexhand_frame(camera.address, timeout=1, on_depth=depth.append)
+    end, recorded_ns = monotonic(), time_ns()
+    raw = dict(raw, depth_file="depth-001.png")
+    png, = depth
+    for name, value in (("color.jpg", jpeg), (raw["depth_file"], png)):
+        with (folder / name).open("xb") as stream:
+            stream.write(value)
+    with (folder / "camera.json").open("x", encoding="utf-8") as stream:
+        json.dump(raw, stream, ensure_ascii=False, allow_nan=False)
+    _check_window(dict(raw, map_version=held["capture"]["map_version"]), held, place["completed_ns"])
+    _require(start < raw["baseline_dexhand"]["stamp"] and 0 <= end - raw["dexhand"]["stamp"] <= .25
+             and _utc(raw["dexhand"]) <= recorded_ns, "placement_photo_clock_mismatch")
+    with (folder / "record.json").open("x", encoding="utf-8") as stream:
+        json.dump(dict(**scope, camera_sha256=digest(raw), recorded_ns=recorded_ns),
+                  stream, ensure_ascii=False, allow_nan=False)
+
+
+def review_placement_photo(folder, *, held, place, after, returned):
+    """Read the extra pair independently. It cannot certify release, stability or handback."""
+    try:
+        _require(folder.is_dir() and not folder.is_symlink(), "invalid_placement_folder")
+        record = strict_json(_read(folder, "record.json"))
+        raw = strict_json(_read(folder, "camera.json"))
+        jpeg = _read(folder, "color.jpg")
+        scope = _placement_scope(held, place)
+        _require(_external(record) and _matches(record, **scope, camera_sha256=digest(raw))
+                 and _matches(raw, source_kind="dexhand", depth_file="depth-001.png")
+                 and _external(raw), "foreign_placement_photo")
+        depth = []
+        validate_saved_capture(folder, raw, jpeg, on_depth=depth.append)
+        _images(jpeg, depth[0])
+        _check_window(dict(raw, map_version=held["capture"]["map_version"]), held, place["completed_ns"])
+        _advance(raw["dexhand"], after["capture"]["baseline_dexhand"])
+        received = _utc(raw["dexhand"])
+        _require(type(record["recorded_ns"]) is int
+                 and received <= record["recorded_ns"] < returned["end_ns"]
+                 and raw["sha256"] != after["capture"]["sha256"], "placement_photo_order_unknown")
+        return dict(**scope, status="supplement_only", image_sha256=raw["sha256"],
+                    received_ns=received, exposure_verified=False, post_settled_verified=False)
+    except (AttributeError, IndexError, KeyError, OSError, OverflowError, RecursionError, TypeError, ValueError):
+        return dict(status="unavailable", physical_result_verified=False)
 
 
 def fixed_review_template(before, held, after, *, grasp, place, returned):

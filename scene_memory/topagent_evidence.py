@@ -4,14 +4,15 @@ The host supplies original bytes and independent records, outside model argument
 The host remains the only owner of action progress, recovery and authorizations.
 """
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from stat import S_ISREG
 
 from core.structured_output import strict_json
-from .action_evidence import _id
+from .action_evidence import EvidenceError, _id, require_evidence as _require
 from .dexhand_camera import _images, dexhand_pair_advanced
 from .field_rack_review import _check_cpu, _marks, _project as project_marks
 from .station_frame import camera_source, exposure_bounds, normalize_initial_coral_frame
@@ -21,10 +22,31 @@ from .topagent_handoff import _latest
 from .topagent_inventory import _context, observation_inventory
 from .topagent_observation_needs import _input_issue, _project
 from .topagent_story import _FRAME
-from .v6_log import _matches, _require, digest
+from .v6_log import _matches, digest
 
 
 _EFFECT_FIELDS = ("raw", "raw_plan", "review_bytes", "review", "effect", "process")
+_FRAME_MAX_AGE_NS = 250_000_000
+_NON_PIXEL_SKILLS = frozenset({
+    "place_seat", "place_water", "open_drawer", "put_bowl", "close_drawer",
+    "discard_carton", "discard_right", "move_box", "retrieve_cup", "place_demo_bowl",
+    "tilt_empty", "shelve_bowl", "stage_blue", "store_old_cup",
+})
+_UNPARSED = object()
+
+
+@dataclass
+class _Record:
+    raw: bytes
+    checksum: str
+    signature: tuple | None
+    value: object = _UNPARSED
+
+
+def _file_signature(path):
+    stat = path.stat(follow_symlinks=False)
+    _require(S_ISREG(stat.st_mode), "linked_story_record")
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def _encoded(value):
@@ -130,19 +152,37 @@ class StoryEvidence:
     review_source(obs), cup_source(step_id, obs) and effect_source(ctx) use the
     native story/step provider contracts. clock() returns (clock_id, now_ns).
 
+    skill_freshness maps non-pixel skills to {max_age_ns, source_ref} from a
+    reviewed host configuration. The default frame age limit is 250 ms.
+    An extension also requires unchanged_source(ctx, obs) to independently
+    return the current call, skill, step and original observation scope along
+    with a source_ref, unchanged=True and interval_ns in the exposure clock.
+    That interval must span the exposure through a new check at the handoff.
+    The source must invalidate on scene changes or loss of coverage.
+
     Use a dedicated folder per run to retain originals before deliver, including
     refused returns. Without a folder this instance can only inspect observations.
     Reopening keeps accepted receipts and historical reviews, never a live frame.
     """
 
     def __init__(self, run_id, task_id, *, folder=None, frame_source=None, review_source=None,
-                 cup_source=None, effect_source=None, clock=None):
+                 cup_source=None, effect_source=None, clock=None, skill_freshness=None,
+                 unchanged_source=None):
         _require(_id(run_id) and _id(task_id), "invalid_story_scope")
         self.scope = dict(run_id=run_id, task_id=task_id)
         self.folder = Path(folder) if folder is not None else None
         self.frame_source, self.review_source = frame_source, review_source
         self.cup_source, self.effect_source, self.clock = cup_source, effect_source, clock
-        self._pins, self._memory = {}, {}
+        self._skill_freshness = deepcopy(skill_freshness) if skill_freshness is not None else {}
+        _require(isinstance(self._skill_freshness, dict) and (not self._skill_freshness
+                 or callable(unchanged_source) and callable(clock))
+                 and all(skill in _NON_PIXEL_SKILLS and isinstance(policy, dict)
+                         and set(policy) == {"max_age_ns", "source_ref"}
+                         and type(policy["max_age_ns"]) is int and policy["max_age_ns"] > _FRAME_MAX_AGE_NS
+                         and _id(policy["source_ref"])
+                         for skill, policy in self._skill_freshness.items()), "invalid_skill_freshness")
+        self._unchanged_source = unchanged_source
+        self._records = {}
         self._current = self._inflight = None
         self._cutoff = 0
         self.last_issue = None
@@ -164,41 +204,56 @@ class StoryEvidence:
     def _scope(self, ctx):
         _require(self.scope == dict(run_id=ctx.run_id, task_id=ctx.task_id), "foreign_story_scope")
 
-    def _read(self, name, *, binary=False):
+    def _record(self, name):
+        record = self._records.get(name)
         if self.folder is None:
-            raw = self._memory.get(name)
-            if raw is None:
+            if record is None:
                 raise FileNotFoundError(name)
-        else:
-            path = self.folder / name
-            _require(not path.is_symlink(), "linked_story_record")
-            raw = path.read_bytes()
+            return record
+        path = self.folder / name
+        signature = _file_signature(path)
+        if record is not None and record.signature == signature:
+            return record
+        raw = path.read_bytes()
+        _require(_file_signature(path) == signature, "changed_story_record")
         checksum = sha256(raw).hexdigest()
-        _require(self._pins.setdefault(name, checksum) == checksum, "changed_story_record")
-        return raw if binary else strict_json(raw)
+        _require(record is None or record.checksum == checksum, "changed_story_record")
+        record = _Record(raw, checksum, signature)
+        self._records[name] = record
+        return record
 
-    def _required(self, name, *, binary=False):
+    def _read(self, name):
+        record = self._record(name)
+        if record.value is _UNPARSED:
+            try:
+                record.value = strict_json(record.raw)
+            except ValueError as exc:
+                raise EvidenceError("invalid_story_record") from exc
+        return deepcopy(record.value)
+
+    def _required(self, name, *, checksum=False):
         try:
-            return self._read(name, binary=binary)
+            return self._record(name).checksum if checksum else self._read(name)
         except OSError:
-            raise ValueError("missing_story_record") from None
+            raise EvidenceError("missing_story_record") from None
 
     def _pin(self, key, value, *, extension=".json", once=False):
         """Only immutable host inputs. Never replace an accepted observation or return."""
         name = key + extension
         raw = value if type(value) is bytes else _encoded(value)
         try:
-            prior = self._read(name, binary=True)
+            prior = self._record(name)
         except FileNotFoundError:
-            _require(name not in self._pins, "missing_story_record")
-            if self.folder is None:
-                self._memory[name] = raw
-            else:
-                with (self.folder / name).open("xb") as stream:
+            _require(name not in self._records, "missing_story_record")
+            signature = None
+            if self.folder is not None:
+                path = self.folder / name
+                with path.open("xb") as stream:
                     stream.write(raw)
-            self._pins[name] = sha256(raw).hexdigest()
+                signature = _file_signature(path)
+            self._records[name] = _Record(raw, sha256(raw).hexdigest(), signature)
         else:
-            _require(not once and raw == prior, "changed_or_replayed_story_record")
+            _require(not once and raw == prior.raw, "changed_or_replayed_story_record")
 
     def invalidate(self, session, reason):
         """Called for a wait, station change or intervention. Never touches host progress."""
@@ -257,7 +312,7 @@ class StoryEvidence:
             return deepcopy(meta), jpeg
         except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as exc:
             self.last_issue = dict(observation_call_id=ctx.call_id, after_call_id=target,
-                                   reason=str(exc) if type(exc) is ValueError else type(exc).__name__)
+                                   reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
             if self.folder and isinstance(packet, dict):
                 # Preserve even a mismatched pair. Do not index it as an observation.
                 refused = dict(self.last_issue, **self.scope)
@@ -294,7 +349,7 @@ class StoryEvidence:
             return _inventory(packet, jpeg, data)
         except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as exc:
             self.last_issue = dict(observation_call_id=meta["observation_call_id"],
-                                   reason=str(exc) if type(exc) is ValueError else type(exc).__name__)
+                                   reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
             raise
 
     def _observation(self, obs, *, replay=False):
@@ -316,8 +371,7 @@ class StoryEvidence:
                  and meta.get("after_call_id") == obs["target_call_id"], "foreign_observation")
         for name, field in (("rgb-" + key + ".jpg", "sha256"), ("depth-" + key + ".png", "depth_sha256")):
             if field == "sha256" or data["source_kind"] == "dexhand":
-                _require(sha256(self._required(name, binary=True)).hexdigest() == meta[field],
-                         "changed_original_frame")
+                _require(self._required(name, checksum=True) == meta[field], "changed_original_frame")
         # A terminal shelf image has no detector inventory. For all other
         # frames preserve the detector, relation, state and operator originals.
         inputs = self._required("inventory-" + key + ".json") if "inventory_scope" in data else None
@@ -330,11 +384,13 @@ class StoryEvidence:
         return data
 
     def review_for(self, obs):
-        # A reviewed past frame is immutable. Re-read its original bytes and
-        # link instead of asking the live reviewer to recreate that observation.
+        # A historical review has its own saved record and original links.
         index = digest(obs["after_call"])
-        key = "review-" + index
         recorded = self.review_source is None or not self._current or self._current[0] != index
+        return self._review(obs, index, recorded=recorded)
+
+    def _review(self, obs, index, *, recorded):
+        key = "review-" + index
         data = self._observation(obs, replay=recorded)
         if recorded:
             row = self._required(key + ".json")
@@ -372,14 +428,14 @@ class StoryEvidence:
         try:
             record = self._read(index)
         except FileNotFoundError:
-            _require(index not in self._pins, "missing_effect_index")
+            _require(index not in self._records, "missing_effect_index")
             return None
         _require(record["target"] == target and _id(record.get("step_id")), "changed_effect_scope")
         key = digest([record["step_id"], *target])
         for field, checksum in record["sources"].items():
             _require(field in _EFFECT_FIELDS, "invalid_effect_source")
-            raw = self._required(field + "-" + key + ".json", binary=True)
-            _require(sha256(raw).hexdigest() == checksum, "changed_effect_source")
+            _require(self._required(field + "-" + key + ".json", checksum=True) == checksum,
+                     "changed_effect_source")
         sources = dict(record["sources"])
         if "cup_before" in record:
             prior = record["cup_before"]
@@ -408,17 +464,60 @@ class StoryEvidence:
             return False
         try:
             self._scope(ctx)
-            key, version, _ = self._current
-            self.review_for(obs)
+            current = self._current
+            key, version, _ = current
             data = obs["data"]
-            clock_id, now_ns = self.clock()
+            if (version != ctx.scene_version or version != obs["scene_version"] or obs["seq"] <= self._cutoff
+                    or key != digest(obs["after_call"]) or data["after_call_id"] is not None
+                    or _latest(ctx.observations) != obs):
+                return False
+            # A cache hit alone does not establish a valid link. Verify the
+            # same claims and digests without querying the provider twice.
+            if "review-link-" + key + ".json" in self._records:
+                self._review(obs, key, recorded=True)
+            else:
+                self.review_for(obs)
             earliest, latest = exposure_bounds(data)
-            return (version == ctx.scene_version == obs["scene_version"] and obs["seq"] > self._cutoff
-                    and key == digest(obs["after_call"]) and data["after_call_id"] is None
-                    and _latest(ctx.observations) == obs and clock_id == data["clock_id"]
-                    and type(now_ns) is int and latest <= now_ns <= earliest + 250_000_000)
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError):
+            clock_id, now_ns = self.clock()
+            if clock_id != data["clock_id"] or type(now_ns) is not int or now_ns < latest:
+                return False
+            if now_ns <= earliest + _FRAME_MAX_AGE_NS:
+                return self._current is current
+            policy = self._skill_freshness.get(ctx.skill)
+            if not policy or now_ns > earliest + policy["max_age_ns"] or self._current is not current:
+                return False
+            return self._unchanged_since_approval(ctx, obs, current, policy, now_ns, earliest)
+        except (EvidenceError, OSError):
             return False
+
+    def _unchanged_since_approval(self, ctx, obs, current, policy, checked_after_ns, earliest):
+        data = obs["data"]
+        if not (_id(ctx.call_id) and _id(ctx.step_id) and callable(ctx.emit)):
+            return False
+        row = self._unchanged_source(ctx, deepcopy(obs))
+        if (not _external(row) or row.get("source_kind") not in ("sensor_review", "visual_review", "rgbd")
+                or not _matches(row, **self.scope, skill=ctx.skill, step_id=ctx.step_id, call_id=ctx.call_id,
+                                observation_id=obs["observation_id"], scene_version=ctx.scene_version,
+                                image_sha256=data["image_sha256"], clock_id=data["clock_id"],
+                                unchanged=True, independent_of_executor=True)
+                or not _id(row.get("source_ref"))):
+            return False
+        span = row.get("interval_ns")
+        clock_id, now_ns = self.clock()
+        if (not isinstance(span, list) or len(span) != 2 or any(type(t) is not int for t in span)
+                or clock_id != data["clock_id"] or type(now_ns) is not int
+                or not 0 <= span[0] <= earliest <= checked_after_ns <= span[1] <= now_ns
+                <= min(earliest + policy["max_age_ns"], span[1] + _FRAME_MAX_AGE_NS)
+                or self._current is not current):
+            return False
+        # A longer budget for human approval never extends the age of the
+        # independent handoff check itself, including time spent recording it.
+        recorded_after = now_ns
+        ctx.emit("approval_scene_rechecked", observation=obs["observation_id"],
+                 source_ref=row["source_ref"], policy_ref=policy["source_ref"], interval_ns=span.copy())
+        clock_id, now_ns = self.clock()
+        return (self._current is current and clock_id == data["clock_id"] and type(now_ns) is int
+                and recorded_after <= now_ns <= min(earliest + policy["max_age_ns"], span[1] + _FRAME_MAX_AGE_NS))
 
     def deliver(self, session, reply):
         """Save before native synchronous callbacks. Only the host accepts or refuses a return."""
@@ -457,9 +556,9 @@ class StoryEvidence:
                 checksum = index["delivery_sha256"]
                 _require(_matches(index, call_id=call_id) and re.fullmatch("[0-9a-f]{64}", checksum),
                          "foreign_receipt_index")
-            raw = self._read("delivery-" + checksum + ".json", binary=True)
-            _require(sha256(raw).hexdigest() == checksum, "changed_original_return")
-            row = strict_json(raw)
+            name = "delivery-" + checksum + ".json"
+            _require(self._record(name).checksum == checksum, "changed_original_return")
+            row = self._read(name)
             _require(_matches(row, **self.scope, call_id=call_id), "foreign_return")
             return row
         except FileNotFoundError:
@@ -492,7 +591,7 @@ class StoryEvidence:
                 value = bundle[field]
                 name = field + "-" + key
                 self._pin(name, asdict(value) if field == "effect" else value)
-                sources[field] = self._pins[name + ".json"]
+                sources[field] = self._records[name + ".json"].checksum
         target = [cid, obs["observation_id"]]
         index = dict(target=target, step_id=ctx.step_id, sources=sources)
         if isinstance(bundle.get("review"), dict):

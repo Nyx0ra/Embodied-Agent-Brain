@@ -88,7 +88,7 @@ def bridge_lines(raw):
             if line.rstrip(b"\r") in accepted]
 
 
-def finish_bridge(root, request, window, *, log_path=None):
+def finish_bridge(root, request, window, *, log_path=None, standby_only=False):
     """Sample after RETURNED. Missing provenance affects evidence only."""
     if not window:
         return dict(_scope(request), reason="bridge_checkpoint_missing")
@@ -115,6 +115,12 @@ def finish_bridge(root, request, window, *, log_path=None):
             delta = stream.read(n + 1)
             _need(len(delta) == n, "bridge_log_changed")
         out.update(lines=bridge_lines(delta), end_ns=time.time_ns(), end_offset=info.st_size)
+        if standby_only:
+            _need(window.get("managed") is True and window.get("bridge_mode") == "standby"
+                  and window.get("purpose") == "observe" and window["call_id"] == "check"
+                  and delta == ("未启动控制发布。\n" + EXIT + "\n").encode(),
+                  "bridge_publication_not_excluded")
+            return dict(out, lines=["未启动控制发布。", EXIT], publication_started=False)
         _need(delta.endswith(b"\n") and not any(token.encode() in delta for token in
               (*ERRORS, "Traceback", "未启动控制发布", "动作中断", "控制异常")),
               "bridge_release_unconfirmed")
@@ -166,6 +172,9 @@ def review_web_results(responses):
             return dict(report, reason="web_frame_not_advanced")
         last = row["frame"]
     placement = responses[1]
+    if any("holding_arms" in r for r in responses) and not (
+            responses[0].get("holding_arms") is True and placement.get("holding_arms") is False):
+        return dict(report, reason="web_carry_transition_unconfirmed")
     measured = _same(placement, estimated_object=False, estimated_depth=False)
     estimated = any(placement.get(k) is True for k in ("estimated_object", "estimated_depth"))
     if not measured:
@@ -179,6 +188,33 @@ def review_web_results(responses):
 def _vector(values, size):
     return (isinstance(values, list) and len(values) == size and all(
         type(v) in (float, int) and isfinite(v) for v in values))
+
+
+def capture_place_plan(req, prepared):
+    """Freeze the Dec 28 Actions.prepare result before perform mutates any state.
+
+    The support point is in torso coordinates, before arm.mirror. Joint and
+    finger waypoints are the selected plan, not measured execution feedback.
+    """
+    def vector(value, n):
+        row = value.tolist() if hasattr(value, "tolist") else list(value)
+        _need(_vector(row, n), "invalid_prepared_vector")
+        return row
+
+    _need(req.action == "place" and req.hand in ("left", "right")
+          and type(req.frame) is int and req.frame > 0
+          and type(req.x) is int and 0 <= req.x < 640
+          and type(req.y) is int and 0 <= req.y < 480, "invalid_prepared_request")
+    carry = prepared.carry
+    _need(isinstance(carry.kind, str) and carry.kind and len(carry.rotation) == 3,
+          "invalid_prepared_geometry")
+    geometry = dict(kind=carry.kind, bottom=vector(carry.bottom, 3),
+                    rotation=[vector(row, 3) for row in carry.rotation],
+                    size=vector(carry.size, len(carry.size)))
+    steps = [[name, vector(q, 7), vector(h, 6)] for name, q, h in prepared.steps]
+    _need(steps and all(isinstance(step[0], str) and step[0] for step in steps), "invalid_prepared_steps")
+    return dict(action="place", hand=req.hand, frame=req.frame, x=req.x, y=req.y,
+                target_torso_m=vector(prepared.target, 3), steps=steps, carry=geometry)
 
 
 def compatible_paths(pick, place):

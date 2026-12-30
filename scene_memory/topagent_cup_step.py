@@ -11,6 +11,7 @@ from .topagent_cups import (_linked, _linked_cup_receipt, _review, dexhand_resul
                             matching_plan, review_cup_outcome, review_cup_step)
 from .topagent_cycle import control_problem
 from .topagent_effect import _external, _latest_frame
+from .topagent_fixed_slot import matching_fixed_slot
 from .topagent_memory import _visible, reviewed_identity
 from .topagent_native_slot import (NATIVE_SLOT_SKILL, SLOT_MEASUREMENT, estimated_slot_geometry,
                                     measured_slot_offset, source_cup_conflict, terminal_cup_conflict,
@@ -121,7 +122,7 @@ def _verdict(reason, conclusion="uncertain", obs=None):
                 evidence=[] if obs is None else [obs["observation_id"]], reason=reason)
 
 
-def cup_verdict(ctx, *, proposal=None, receipt=None, raw=None, review=None, raw_plan=None):
+def cup_verdict(ctx, *, proposal=None, receipt=None, raw=None, review=None, raw_plan=None, fixed_folder=None):
     """Verify one approved move using the original receipts and trusted reviews.
 
     The provider must obtain the pre-action proposal, receipt, raw files and
@@ -146,17 +147,24 @@ def cup_verdict(ctx, *, proposal=None, receipt=None, raw=None, review=None, raw_
             return _verdict("matching_native_slot_return_required")
         if problem := control_problem(receipt):
             return _verdict(problem)
-        signal = dexhand_result(raw)
-        if signal["decision"] == "inspect_failed_lift":
-            return _verdict("trial_lift_failed")
-        if signal["decision"] not in ("inspect_grip", "inspect_placement"):
-            return _verdict("resolve_original_cup_attempt")
-        holding = signal["decision"] == "inspect_grip"
-        if holding:
-            if not matching_plan(dict(proposal, place="hold"), raw_plan, attempt=signal["attempts"]):
-                return _verdict("inspect_final_cup_plan")
+        fixed = proposal.get("place") == "fixed_slot"
+        if fixed or fixed_folder is not None:
+            if (not fixed or native_slot or not matching_fixed_slot(
+                    fixed_folder, action, proposal, receipt["result"]["data"], review, raw, raw_plan)):
+                return _verdict("matching_fixed_slot_evidence_required")
+            holding, attempt = False, 1
         else:
-            if not matching_plan(proposal, raw_plan, attempt=signal["attempts"],
+            signal = dexhand_result(raw)
+            if signal["decision"] == "inspect_failed_lift":
+                return _verdict("trial_lift_failed")
+            if signal["decision"] not in ("inspect_grip", "inspect_placement"):
+                return _verdict("resolve_original_cup_attempt")
+            holding, attempt = signal["decision"] == "inspect_grip", signal["attempts"]
+        if holding:
+            if not matching_plan(dict(proposal, place="hold"), raw_plan, attempt=attempt):
+                return _verdict("inspect_final_cup_plan")
+        elif not fixed:
+            if not matching_plan(proposal, raw_plan, attempt=attempt,
                                  reported=(receipt["result"]["data"], review or {})):
                 return _verdict("inspect_final_cup_plan")
             axis = [row[1] for row in plan["object"]["B"]]
@@ -174,7 +182,7 @@ def cup_verdict(ctx, *, proposal=None, receipt=None, raw=None, review=None, raw_
         if (not _reviewed_exposure(data, review)
                 or not _matches(review, after_call_id=action["call_id"], station=proposal["station"],
                                 table_instance_id=proposal["table_instance_id"], instance_id=proposal["instance_id"],
-                                proposal_sha256=digest(proposal), attempt=signal["attempts"],
+                                proposal_sha256=digest(proposal), attempt=attempt,
                                 plan_sha256=sha256(raw_plan).hexdigest(), interrupted=False)):
             return _verdict(pending)
         if problem := control_problem(receipt, clock_id=review["clock_id"], exposure_ns=exposure_bounds(data)[0]):
@@ -230,10 +238,15 @@ def cup_verdict(ctx, *, proposal=None, receipt=None, raw=None, review=None, raw_
             return _verdict("destination_cup_evidence_conflict")
         if terminal_cup_conflict(review, landing, placed):
             return _verdict("cup_terminal_conditions_failed", "failure", obs)
-        if (data.get("held") is not None or review.get("upright") is not True
-                or review_cup_outcome(ctx, proposal, receipt, raw, review,
-                                      raw_plan=raw_plan)["decision"] != "placement_supported"):
+        if fixed:
+            supported = _matches(review, destination_matched=True, released=True, stable=True, hand_clear=True,
+                                 protected_unchanged=True, moved_object_ids=[proposal["instance_id"]])
+        else:
+            supported = review_cup_outcome(ctx, proposal, receipt, raw, review,
+                                           raw_plan=raw_plan)["decision"] == "placement_supported"
+        if data.get("held") is not None or review.get("upright") is not True or not supported:
             return _verdict(pending)
         return _verdict("single_cup_placement_confirmed", "success", obs)
-    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, StopIteration):
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, StopIteration,
+            ImportError, OSError, RuntimeError):
         return _verdict("invalid_cup_evidence")

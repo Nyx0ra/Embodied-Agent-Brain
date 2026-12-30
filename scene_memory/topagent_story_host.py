@@ -2,12 +2,13 @@
 from copy import deepcopy
 from dataclasses import replace
 
+from .action_evidence import EvidenceError, review_fault
 from .topagent_binding import binding_specs
 from .topagent_cycle import attach_native_returns
 from .topagent_handoff import _latest
 from .topagent_protection import cup_constraint, pending_protection_queries, validate_story_protection
 from .topagent_steps import _check_return_provider, _recorded, _scope_matches, observation_handlers, reviewed_registry
-from .topagent_story import _UNUSABLE, _evaluate, _rules
+from .topagent_story import _evaluate, _rules
 from .v6_log import _matches, _require, digest
 
 
@@ -82,11 +83,12 @@ def _available(report, specs, ctx):
         from .topagent_cleanup_story import discard_bindings
         name = "discard_right"
         args = discard_bindings(name, args)
-    if report["story"] == "02" and name == "move_slot" and name not in specs and "dexhand_grasp" in specs:
+    if (report["story"] == "02" and name == "move_slot" and name not in specs and "dexhand_grasp" in specs
+            and "slot_centers_torso_m" not in report):
         from .topagent_native_slot import project_slot_sequence
         try:
             args = project_slot_sequence(report)
-        except (KeyError, TypeError, ValueError) as exc:
+        except ValueError as exc:
             outside = str(exc) == "remaining_moves_outside_side_range"
             result = dict(report, decision="report" if outside else "observe",
                           reason=str(exc) if outside else "measured_offset_required",
@@ -120,7 +122,7 @@ def _available(report, specs, ctx):
             return dict(report, next_skill=name, bindings=args)
         except SchemaError:
             reason = "registered_skill_argument_mismatch"
-        except (ValueError, KeyError) as exc:
+        except ValueError as exc:
             decision, reason, missing = "observe", "workstation_preconditions_missing", [str(exc)]
     else:
         reason = "required_skill_not_registered"
@@ -135,12 +137,19 @@ def _same_cup_plan(session, ctx, report):
     if ctx.skill not in ("move_slot", "dexhand_grasp"):
         return True
     from .topagent_table_story import slot_bindings
+    from .topagent_fixed_slot import FIXED_SLOTS
 
     pre = _recorded(session, ctx.step_id, "step_review").get("proposal", {})
     if not _matches(pre, instance_id=report.get("target"), decision="review_plan",
                     table_instance_id=report.get("table_instance_id")):
         return False
-    signed = pre["distance_cm"] * (1 if pre["place"] == "left" else -1) / 100
+    if pre["place"] == "fixed_slot" or any(k in report for k in FIXED_SLOTS):
+        if (ctx.skill != "move_slot" or pre["place"] != "fixed_slot"
+                or not all(k in report and digest(pre.get(k)) == digest(report[k]) for k in FIXED_SLOTS)):
+            return False
+        signed = pre["offset_m"]
+    else:
+        signed = pre["distance_cm"] * (1 if pre["place"] == "left" else -1) / 100
     return (abs(signed - report["offset_m"]) <= 1e-6
             and all(k in report and digest(pre.get(k)) == digest(report[k])
                     for k in ("axis_in_plan", "axis_frame_id", "slot_axis_m", "measurement_ref"))
@@ -154,7 +163,9 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
     """Wrap only operator-approved SkillSpec instances supplied by the host.
 
     review_story is a passive host query. Its result must agree at approval
-    with both the bound arguments and a fresh review. The shelf and move_slot
+    with both the bound arguments and a fresh review. still_current is called
+    at the approved handoff with the exact source observation and skill.
+    The shelf and move_slot
     actions additionally require review_step and their dedicated P0 verifier.
     No automatic replan, invocation, retry or credential handling.
     """
@@ -215,7 +226,8 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
                  view_check=report.get("view_check"), operation_view=report.get("operation_view"),
                  sources=report.get("sources", {}),
                  confirmed=report["confirmed"], observation_id=report.get("observation_id"),
-                 question=report.get("question"), question_text=report.get("question_text"))
+                 question=report.get("question"), question_text=report.get("question_text"),
+                 **{key: report[key] for key in ("error_type", "error_source") if key in report})
         return dict(status="ok", data=report)
 
     def bind(args, ctx):
@@ -253,20 +265,27 @@ def story_registry(number, *, actions, session_for, frame_for, inventory_for_fra
             try:
                 session = session_for()
                 report = evaluate(ctx)
+                if report["reason"] == "story_internal_error":
+                    return dict(status="rejected", data=dict(reason=report["reason"], sent=False,
+                                error_type=report["error_type"], error_source=report["error_source"]))
                 last = next((e for e in reversed(session.audit) if e.get("stage") == "story_recommendation"
                              and e["event"] == "skill_io" and e["skill"] == "review_story"), {})
                 if (validate_story_protection(report, session.state)
                         or not _matches_advice(report, spec.name, args) or last.get("signature") != _signature(report)
-                        or not _same_cup_plan(session, ctx, report)
-                        or spec.name != single and still_current(ctx, deepcopy(_latest(ctx.observations))) is not True):
+                        or not _same_cup_plan(session, ctx, report)):
                     return dict(status="rejected", data=dict(reason="review_current_story_before_action", sent=False))
                 if spec.name == "shelve_bowl":
                     pair = shelf_pair(ctx.step_id, args)
                     if pair["status"] != "preview_only":
                         return dict(status="rejected", data=dict(reason=pair["reason"], sent=False))
+                if spec.name != single and still_current(ctx, deepcopy(_latest(ctx.observations))) is not True:
+                    return dict(status="rejected", data=dict(reason="review_current_story_before_action", sent=False))
                 ctx.emit("story_review_used", sources=report["sources"])
-            except _UNUSABLE:
-                return dict(status="rejected", data=dict(reason="incomplete_story_preflight", sent=False))
+            except EvidenceError as err:
+                return dict(status="rejected", data=dict(reason=str(err), sent=False))
+            except Exception as err:
+                return dict(status="rejected", data=dict(reason="story_internal_error", sent=False,
+                                                         **review_fault(err)))
             return spec.handler(args, ctx)
         return replace(spec, handler=guarded, version=spec.version + "-619-story1")
 

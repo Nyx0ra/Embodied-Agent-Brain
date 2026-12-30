@@ -1,9 +1,11 @@
 """Original native control flow, generated linked evidence and a closed transport."""
-from collections import deque
+from collections import Counter, deque
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
 import json
+from pathlib import Path
+from time import monotonic_ns, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -447,6 +449,127 @@ def test_exposure_uncertainty_bounds_apply_before_handoff_and_at_submission(tmp_
     assert not port.still_current(ctx, obs)
     now = 55
     assert not port.still_current(ctx, obs)
+
+
+def _record_view(port, i, history=()):
+    ctx = SimpleNamespace(run_id="run", task_id="task", call_id=f"look-{i}", skill="observe",
+                          observations=tuple(history), target=None, scene_version=i - 1)
+    meta, image = port.frame_for(ctx)
+    data = dict(run_id="run", task_id="task", observation_call_id=ctx.call_id, after_call_id=None,
+                synthetic=False, objects={}, scene_version=i)
+    _capture_result(data, meta, image, None, None, None)
+    port.inventory_for_frame(image, data)
+    data["inventory_scope"] = "frame"
+    return dict(subject="world", observation_id=f"world-{i}", seq=i, scene_version=i,
+                after_call=ctx.call_id, target_call_id=None, data=data)
+
+
+def _independent_review(obs):
+    return dict({key: obs["data"][key] for key in _FRAME}, observation_id=obs["observation_id"],
+                independent_of_executor=True, review_ref=f'review-{obs["observation_id"]}',
+                source_kind="visual_review", facts=dict(hands_clear=True))
+
+
+def test_story_history_hashes_original_pairs_once_per_open(tmp_path, monkeypatch):
+    original_read = Path.read_bytes
+    reads = Counter()
+
+    def count_reads(path):
+        if path.parent == tmp_path and path.suffix in (".jpg", ".png"):
+            reads[path.name] += 1
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count_reads)
+    port = StoryEvidence("run", "task", folder=tmp_path, review_source=_independent_review,
+                         frame_source=lambda ctx: _packet(ctx, table_rows()[0], ctx.scene_version + 1,
+                                                          ctx.scene_version + 1))
+    history = []
+    for i in range(1, 21):
+        obs = _record_view(port, i, history)
+        history.append(obs)
+        port.review_for(obs)
+        for past in history[:-1]:
+            port.review_for(past)
+    assert not reads  # The writer already validated and pinned each pair.
+    reopened = StoryEvidence("run", "task", folder=tmp_path)
+    for _ in range(3):
+        for obs in history:
+            assert reopened.review_for(obs)["facts"]["hands_clear"]
+    assert len(reads) == 40 and set(reads.values()) == {1}
+    old_depth = tmp_path / ("depth-" + digest(history[0]["after_call"]) + ".png")
+    preserved = original_read(old_depth)
+    old_depth.write_bytes(preserved[:-1] + bytes([preserved[-1] ^ 1]))
+    with pytest.raises(ValueError, match="changed_story_record"):
+        reopened.review_for(history[0])
+    with pytest.raises(ValueError, match="changed_original_frame"):
+        StoryEvidence("run", "task", folder=tmp_path).review_for(history[0])
+
+
+def test_reading_a_conflicting_link_does_not_make_it_an_accepted_review(tmp_path):
+    port = StoryEvidence("run", "task", folder=tmp_path, review_source=_independent_review,
+                         frame_source=lambda ctx: _packet(ctx, table_rows()[0], 1, 50),
+                         clock=lambda: ("steady", 60))
+    obs = _record_view(port, 1)
+    key = digest(obs["after_call"])
+    (tmp_path / f"review-link-{key}.json").write_bytes(b'{"observation_id":"other"}')
+    with pytest.raises(ValueError, match="changed_or_replayed_story_record"):
+        port.review_for(obs)
+    ctx = SimpleNamespace(run_id="run", task_id="task", scene_version=1, observations=(obs,))
+    assert not port.still_current(ctx, obs)
+
+
+def test_slow_approval_needs_configured_skill_and_current_unchanged_evidence(tmp_path):
+    stamp = monotonic_ns()
+    fault = None
+    clock_offset_ns = 0
+    audited = []
+
+    def unchanged_source(ctx, obs):
+        row = dict(run_id="run", task_id="task", call_id=ctx.call_id, skill=ctx.skill, step_id=ctx.step_id,
+                   scene_version=ctx.scene_version, observation_id=obs["observation_id"],
+                   image_sha256=obs["data"]["image_sha256"], clock_id="steady", independent_of_executor=True,
+                   source_kind="sensor_review", source_ref="recorded-monitor-read",
+                   unchanged=fault != "changed", interval_ns=[stamp, monotonic_ns()])
+        if fault == "old":
+            row["interval_ns"][1] = stamp
+        elif fault == "foreign-frame":
+            row["image_sha256"] = "0" * 64
+        elif fault == "intervened":
+            port.invalidate(ctx, "scene changed between approval and handoff")
+        return row
+
+    policy = dict(max_age_ns=15_000_000_000, source_ref="controlled-non-pixel-policy")
+    port = StoryEvidence("run", "task", folder=tmp_path, review_source=_independent_review,
+                         frame_source=lambda ctx: _packet(ctx, table_rows()[0], 1, stamp),
+                         clock=lambda: ("steady", monotonic_ns() + clock_offset_ns),
+                         skill_freshness={"move_box": policy}, unchanged_source=unchanged_source)
+    obs = _record_view(port, 1)
+    port.review_for(obs)
+    ctx = SimpleNamespace(run_id="run", task_id="task", call_id="approved-1", skill="move_box", step_id="step-1",
+                          scene_version=1, observations=(obs,), state={"seq": 2},
+                          emit=lambda stage, **details: audited.append((stage, details)))
+    sleep(3)
+    assert port.still_current(ctx, obs)
+    assert audited[0][0] == "approval_scene_rechecked"
+    assert audited[0][1]["policy_ref"] == policy["source_ref"]
+    for skill in ("place_seat", "move_slot", "dexhand_grasp"):
+        assert not port.still_current(SimpleNamespace(**(vars(ctx) | {"skill": skill})), obs)
+    clock_offset_ns = policy["max_age_ns"]
+    assert not port.still_current(ctx, obs)
+    clock_offset_ns = 0
+    def delayed_audit(*args, **kwargs):
+        nonlocal clock_offset_ns
+        clock_offset_ns = 300_000_000
+    delayed = SimpleNamespace(**(vars(ctx) | {"emit": delayed_audit}))
+    assert not port.still_current(delayed, obs)
+    assert clock_offset_ns == 300_000_000
+    clock_offset_ns = 0
+    for fault in ("old", "foreign-frame", "changed", "intervened"):
+        assert not port.still_current(ctx, obs)
+    assert len(audited) == 1
+    with pytest.raises(ValueError, match="invalid_skill_freshness"):
+        StoryEvidence("run", "task", skill_freshness={"move_slot": policy},
+                      clock=port.clock, unchanged_source=unchanged_source)
 
 
 def test_coral_shelf_preserves_original_exposures_and_detects_changed_analysis(tmp_path):

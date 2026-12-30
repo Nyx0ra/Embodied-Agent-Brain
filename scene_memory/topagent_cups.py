@@ -12,6 +12,7 @@ from .cup_memory_trial import choose, remember
 from .desk_placement import _number, _vector
 from .station_frame import same_camera_service
 from .topagent_effect import _coral, _external, _latest_frame
+from .topagent_fixed_slot import FIXED_SLOTS, measured_centers
 from .topagent_memory import _cups as slot_view, _station_view, _visible, review_action
 from .topagent_native_slot import (NATIVE_SLOT_SKILL, estimated_slot_geometry,
                                    project_slot_args, source_cup_conflict, terminal_cup_conflict)
@@ -176,7 +177,18 @@ def review_cup_step(session, step_id, goal, evidence, *, invalidated_seq=None,
             if (not _matches(evidence, in_use=False, other_table_unchanged=True)
                     or not _id(args.get("destination")) or args["destination"] != evidence.get("destination")):
                 return _review("recheck_wait_and_storage")
-        proposal = _placement(evidence)
+        if intent == "move_slot" and any(k in evidence for k in FIXED_SLOTS):
+            if native_slot:
+                return _review("fixed_slot_requires_explicit_move")
+            if not _matches(evidence, same_surface=True, path_clear=True, destination_free=True):
+                return _review("check_landing_and_path")
+            centers = measured_centers(evidence, src, dst)
+            # Dec 28 picks a support point, not a legacy B[:,1] displacement.
+            proposal = _review("review_plan", place="fixed_slot", target_torso_m=list(centers[dst]),
+                               slot_centers_torso_m=[list(c) for c in centers],
+                               slot_tolerance_m=evidence["slot_tolerance_m"])
+        else:
+            proposal = _placement(evidence)
         if native_slot and proposal["decision"] == "review_plan":
             if args != project_slot_args({"cup_id": oid}, evidence["offset_m"]):
                 return _review("native_slot_arguments_disagree")

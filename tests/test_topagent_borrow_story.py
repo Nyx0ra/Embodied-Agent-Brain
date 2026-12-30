@@ -114,6 +114,18 @@ def test_departure_memory_selects_different_cups_and_completes_only_ordered_stor
     assert len(result["confirmed"]) == 3
 
 
+def test_protected_cup_interval_includes_both_exposure_uncertainties():
+    rows = borrow_rows()[:3]
+    for row in rows:
+        row["data"]["exposure_error_ns"] = 5
+    interval = rows[2]["facts"]["protection_history"]["interval_ns"]
+    assert review_borrow(rows)["decision"] != "review_action"
+    interval[1] += 5
+    assert review_borrow(rows)["decision"] != "review_action"
+    interval[0] -= 5
+    assert review_borrow(rows)["decision"] == "review_action"
+
+
 def test_long_table_detection_reports_without_grasp():
     result = review_borrow(borrow_rows(found_long=True))
     assert result["decision"] == "report" and "next_skill" not in result

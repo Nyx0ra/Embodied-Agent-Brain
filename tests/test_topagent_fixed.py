@@ -1,17 +1,30 @@
 """Native approvals and the closed handoff. No controller, device or motion."""
 from collections import deque
 from copy import deepcopy
-from hashlib import sha256
 import json
 
 import pytest
 
 from scene_memory import fixed_trial as fx
+from scene_memory.dexhand_camera import capture_dexhand_frame
 from scene_memory.topagent_fixed import inspect_fixed_host
-from scripts.check_619_topagent import client_for
+from scene_memory.topagent_entry import client_for
 from scripts.field619 import fixed_host as field
 from test_fixed_transfer import (_BASE, _operator, fake, recorder, register_action, snapshot, transfer_case)
-from test_topagent_steps import _image
+from test_fixed_trial import _wire_depth
+
+
+def preflight_frames(sensor):
+    """Feed the same DexHand stream that will later provide the selected views."""
+    def frame(ctx):
+        i = len(ctx.observations)
+        sensor.responses[:0] = [_wire_depth(j) for j in (i, i + 1)]
+        sensor.clock = 30.15 + .1 * i
+        meta, jpeg = capture_dexhand_frame("/offline/.camera.sock")
+        sensor.clock = 30.45
+        return dict(meta, run_id=ctx.run_id, task_id=ctx.task_id, observation_call_id=ctx.call_id,
+                    after_call_id=None, map_version="local"), jpeg
+    return frame
 
 
 @pytest.fixture
@@ -22,14 +35,7 @@ def approved(transfer_case, tmp_path, monkeypatch):
 
     make, sensor = transfer_case
 
-    def frame(ctx):
-        i = len(ctx.observations) + 1
-        jpeg = _image(i)
-        meta = dict(run_id=ctx.run_id, task_id=ctx.task_id, observation_call_id=ctx.call_id, after_call_id=None,
-                    serial="device", session="A", frame_id=i, baseline_frame_id=i-1, map_version="local",
-                    baseline_timestamp_ms=i*100-5, device_timestamp_ms=i*100, producer_age_s=.02,
-                    image_size=[640, 480], sha256=sha256(jpeg).hexdigest())
-        return meta, jpeg
+    frame = preflight_frames(sensor)
 
     def inventory(jpeg, data):
         return dict(data, robot_station="table", held=None, inventory_scope="semantic_2d_only",

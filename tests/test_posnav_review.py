@@ -8,7 +8,7 @@ import pytest
 from scene_memory.operation_view import review_arrived_view
 from scene_memory.posnav_review import review_navigation_log, review_posnav
 from scene_memory.topagent_stations import review_station_view
-from scripts.review_619_stations import review_navigation_archive
+from scripts.review_619_stations import main, review_navigation_archive
 from test_operation_view import limits, CUP
 from test_topagent_observation_needs import frame, item
 
@@ -360,3 +360,53 @@ def test_missing_navigation_archive_cannot_confirm_stop_or_arrival(tmp_path):
     assert set(report["errors"]) == {"map", "controller"}
     assert report["status"] == "paused" and report["reason"] == "archive_incomplete"
     assert not report["execution_authorized"] and not report["physical_result_verified"]
+
+
+def test_desktop_adjustment_and_start_reply_are_kept_apart_from_controller_run(tmp_path, capsys):
+    controller = tmp_path / "controller.log"
+    desktop = tmp_path / "nav-window.log"
+    controller.write_text('G1_NAV {"run": 42, "event": "request", "goal": [1.4, 2.0, 0.0]}\n',
+                          encoding="utf-8")
+    desktop.write_text(
+        "2026-12-24 13:24:15,066 goal adjusted 0.10 m: (1.5, 2.0, 0.0) -> (1.4, 2.0, 0.0)\n"
+        "2026-12-24 13:24:17,785 start result via navigation status: "
+        "{'goal_stamp_ns': 1798089855066406865, 'reply_id': 42, 'success': True}\n"
+        "2026-12-24 13:24:20,000 goal adjusted 0.05 m: (1.5, 2.0, 0.0) -> (1.45\n",
+        encoding="utf-8")
+    assert main(["log", "--log", str(controller), "--desktop-log", str(desktop)]) == 2
+    result = json.loads(capsys.readouterr().out)
+    screen = result["desktop"]
+    assert screen["adjustments"] == [dict(line=1, backoff_m=.1, drawn_goal=dict(x=1.5, y=2., yaw=0.),
+                                          adjusted_goal=dict(x=1.4, y=2., yaw=0.))]
+    assert screen["malformed_lines"] == [3]
+    assert screen["start_replies"] == [dict(line=2, goal_stamp_ns=1798089855066406865, reply_id=42, success=True)]
+    assert screen["request_correlation"] == "desktop_records_have_no_host_call_or_controller_run"
+    assert result["traces"][0]["run"] == 42 and not result["traces"][0]["completion_reported"]
+    assert result["physical_result_verified"] is screen["execution_authorized"] is False
+
+
+def test_desktop_unpaired_ends_are_diagnostics_only(tmp_path, capsys):
+    desktop, controller = tmp_path / "desktop.log", tmp_path / "controller.log"
+    controller.write_text("", encoding="utf-8")
+    desktop.write_text("2026-12-28 18:22:05,665 end after walk: One-cell goal clearance blocked [goal_clearance_blocked]\n"
+                       "2026-12-28 18:25:11,683 end after fine_yaw_settle: Final approach completed\n",
+                       encoding="utf-8")
+    assert main(["log", "--log", str(controller), "--desktop-log", str(desktop)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    screen = result["desktop"]
+    assert not result["traces"] and not screen["stop_verified"] and not screen["control_returned"]
+    assert [row["completion_reported"] for row in screen["terminal_events"]] == [False, True]
+    assert not screen["execution_authorized"] and not screen["retry_allowed"]
+
+
+def test_station_view_cli_needs_an_explicit_controller_run_link(trial, tmp_path, capsys):
+    context = tmp_path / "context.json"
+    inventory = tmp_path / "inventory.json"
+    data = trial.pop("inventory")
+    inventory.write_text(json.dumps(data), encoding="utf-8")
+    context.write_text(json.dumps(dict(trial, skill="retrieve_cup", target=CUP, envelope=limits(data),
+                                       require_controller=False)), encoding="utf-8")
+    assert main(["view", "--review", str(inventory), "--context", str(context)]) == 2
+    nav = json.loads(capsys.readouterr().out)["navigation"]
+    assert nav["blocked_at"] == "controller" and nav["reason"] == "controller_link_required"
+    assert nav["arrival_verified"] is nav["stop_verified"] is nav["control_returned"] is False

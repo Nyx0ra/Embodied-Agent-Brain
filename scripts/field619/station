@@ -1,0 +1,29 @@
+#!/bin/bash
+# Separate from go. No implicit service or device operation.
+set -euo pipefail
+umask 077
+cd -P -- "$(dirname -- "$0")"
+release=$PWD
+case "${1:---assemble-only}" in
+  --assemble-only|--window-only|--offline-only|--progress|--departure) [[ $# -le 1 ]] || exit 2; exec "$release/go" "${1:---assemble-only}" ;;
+  --receiver|--keeper) [[ $# == 1 && -t 0 && -t 1 && -t 2 ]] || exit 2 ;;
+  *) exit 2 ;;
+esac
+[[ ${G1_NAV_ROOT:-$HOME/robot/RealWorldG1} == "$HOME/robot/RealWorldG1" &&
+   ${DEX_ROOT:-$HOME/robot/grasp} == "$HOME/robot/grasp" &&
+   ${G1_STATE_SOCKET:-$HOME/robot/g1config/.monitor.sock} == "$HOME/robot/g1config/.monitor.sock" &&
+   ${G1_CAMERA_SOCKET:-$HOME/robot/grasp/.camera.sock} == "$HOME/robot/grasp/.camera.sock" ]] || exit 2
+if [[ $1 == --receiver ]]; then
+    [[ -n ${DISPLAY:-} ]] || exit 2
+    cd -P -- "$HOME/robot/grasp"
+fi
+# guard.sh uses USER under nounset. Derive it from the effective account,
+# never from the invoking terminal's environment.
+account=$(/usr/bin/id -un)
+[[ -n $account ]] || exit 2
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" USER="$account" LANG=C.UTF-8 \
+  DISPLAY="${DISPLAY:-}" XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}" \
+  G1_STATE_SOCKET="$HOME/robot/g1config/.monitor.sock" \
+  PYTHONPATH="$release" BRAIN_619_RELEASE="$release/agent_v1/g1_release.json" AGENT_V1_BRAIN_ROOT="$release/selector" \
+  PYTHONNOUSERSITE=1 PYTHONFAULTHANDLER=1 HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
+  "$HOME/robot/grasp/env/runtime/bin/python" -s -B -u -m scripts.field619.fixed_station "$1"

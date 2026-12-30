@@ -7,6 +7,7 @@ import re
 
 from .action_evidence import _id
 from .cup_memory_trial import COLORS, SLOTS, choose, remember
+from .station_frame import exposure_bounds
 from .topagent_effect import _external
 from .topagent_memory import _visible, reviewed_identity
 from .topagent_protection import matches_protected_action
@@ -186,9 +187,10 @@ def _protected_interval(start, row, protected, used_refs):
         return None
     span = record.get("interval_ns")
     begin, end = start["data"], row["data"]
+    first, last = exposure_bounds(begin), exposure_bounds(end)
     if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)
             or not _matches(begin, **{k: end[k] for k in ("run_id", "task_id", "clock_id", "map_version")})
-            or not 0 <= span[0] <= begin["exposure_ns"] < end["exposure_ns"] <= span[1]):
+            or not 0 <= span[0] <= first[0] <= first[1] < last[0] <= last[1] <= span[1]):
         return None
     used_refs.add(record["source_ref"])
     moving = record.get("motion_detected")

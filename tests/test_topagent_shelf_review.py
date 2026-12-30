@@ -223,6 +223,34 @@ def test_field_shelf_verification_requires_the_bound_grip_process_and_terminal_w
                           evidence=["world2"])
 
 
+def test_native_shelf_selection_must_match_handoff_and_effect_call(field_call):
+    from agent_v1.g1skills import TRANSPORT
+    from agent_v1.selection import RECORD_FORMAT
+
+    action = field_call["ctx"].target
+    loaded = field_call["process"]["loaded_adapter"]
+    info = dict(artifact_id=loaded["artifact_id"], task=SHELF, step=40000)
+    action.update(handoff=info.copy(), native_return=True)
+    data = field_call["receipt"]["result"]["data"]
+    data.update(info)
+    record = dict(info, format=RECORD_FORMAT, transport=TRANSPORT, real_g1skills_service=True,
+                  run_id="run", task_id="task", call_id="action", subgoal_id="s1", scene_version=1,
+                  skill="shelve_bowl", target="b", parameters=action["args"].copy(), checkpoint_step=40000,
+                  instruction=field_call["field_profile"]["station"]["profile"]["instruction"],
+                  rank=16, state="selected", http_status=200, delivery="delivered", error=None,
+                  execution_authorized=False, action_completed=False)
+    for wrong in (None, dict(record, call_id="prior"), dict(record, scene_version=0), dict(record, rank=32),
+                  dict(record, state="in_doubt"), dict(record, replayed_from_ledger=True),
+                  dict(record, parameters=dict(record["parameters"], layer=3)),
+                  dict(record, transport="in_memory"), dict(record, artifact_id="other")):
+        loaded["selection_record"] = wrong
+        assert shelf_step_verdict(**field_call)["reason"] == "same_call_shelf_selection_required"
+    loaded["selection_record"] = record
+    assert shelf_step_verdict(**field_call)["conclusion"] == "success"
+    action["handoff"]["artifact_id"] = "other"
+    assert shelf_step_verdict(**field_call)["reason"] == "same_call_shelf_selection_required"
+
+
 @pytest.mark.parametrize("change,reason", [
     ("absent", "same_call_shelf_process_required"),
     ("call", "same_call_shelf_process_required"), ("prior", "same_call_shelf_process_required"),

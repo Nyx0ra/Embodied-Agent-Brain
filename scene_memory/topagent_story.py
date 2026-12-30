@@ -5,20 +5,19 @@ record a second plan or accept completed steps from a camera or a model.
 """
 from copy import deepcopy
 
-from .action_evidence import _id
+from .action_evidence import EvidenceError, _id, require_evidence as _require, review_fault
 from .desk_placement import _vector
 from .station_frame import exposure_bounds, same_camera_service
 from .topagent_cycle import cycle_advice, handoff_problem, observation_cutoff, original_receipt, stopped
 from .topagent_effect import _coral, _external
 from .topagent_protection import validate_story_protection
-from .v6_log import _matches, _require, digest
+from .v6_log import _matches, digest
 from .v6_navigation import _STATION, _check_station_bounds, _navigation as check_station
 
 
 _FRAME = ("run_id", "task_id", "observation_call_id", "after_call_id", "image_sha256",
           "evidence_ref", "map_version", "clock_id", "exposure_ns", "scene_version")
 _DECISIONS = {"review_action", "observe", "wait", "clarify", "pause", "report", "complete"}
-_UNUSABLE = (ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration, OverflowError)
 
 
 class _NavigationIssue(ValueError):
@@ -26,7 +25,9 @@ class _NavigationIssue(ValueError):
 
     def __init__(self, reason, report):
         super().__init__(reason)
-        keys = ("request_id", "controller_session", "controller_run", "transport_status",
+        keys = ("request_id", "transport_request_id", "controller_session", "controller_run", "transport_status",
+                "action_arrived", "motion_state", "motion_ref", "transform_version", "internal_error_m",
+                "settled_estimate_in_tolerance", "physical_stop_confirmed", "control_handoff_confirmed",
                 "transport_reason", "blocked_at", "arrival_verified", "stop_verified",
                 "control_returned", "fresh_frame", "nav_evidence_ref")
         self.details = {k: report[k] for k in keys if k in report}
@@ -50,7 +51,7 @@ def _rules(number):
     if number == "05":
         from .topagent_desk_story import review_desk
         return review_desk
-    raise ValueError("unknown_story")
+    raise EvidenceError("unknown_story")
 
 
 def _navigation(review, prev, data, stations):
@@ -75,7 +76,10 @@ def _navigation(review, prev, data, stations):
     errors = nav.get("alignment_error_m_rad")
     _require(_matches(nav, measured=True, **{k: profile[k] for k in _STATION})
              and _vector(errors, 2) and min(errors) >= 0, "measured_station_and_frame_required")
-    _check_station_bounds(profile, nav.get("final_pose"), errors, "measured arrival")
+    try:
+        _check_station_bounds(profile, nav.get("final_pose"), errors, "measured arrival")
+    except ValueError as exc:
+        raise EvidenceError(str(exc)) from exc
     scope = {key: nav[key] for key in ("run_id", "task_id", "navigation_call_id", "clock_id")}
     _require(stopped(nav.get("stop_events"), scope, nav["arrived_ns"], nav["standstill_ns"],
                      {nav["arrival_ref"]}), "navigation_stop_move_and_balance_stand_required")
@@ -157,7 +161,7 @@ def _action(session, obs, before, receipt_for, checked):
     problem = handoff_problem(original, before_ns=before_ns, clock_id=data["clock_id"],
                               exposure_ns=exposure_bounds(data)[0])
     if problem:
-        raise ValueError(problem)
+        raise EvidenceError(problem)
     control = original["result"]["data"]
     _require(before_ns < control["operation_start_ns"]
              and _matches(control, **action["return_fields"]), "action_before_its_observation")
@@ -214,8 +218,17 @@ def _refresh_matches(previous, row, *, number=None):
             # coordinate frame, axis and every slot still have to agree.
             facts["measurement_ref"] = "current_slot_measurement"
         for history in (facts.get("desk", {}).get("white_history"), facts.get("protection_history")):
-            if history and history["interval_ns"][1] == frame["data"]["exposure_ns"]:
-                history["interval_ns"][1] = "current_exposure"
+            if history is None:
+                continue
+            span = history.get("interval_ns") if isinstance(history, dict) else None
+            earliest, latest = exposure_bounds(frame["data"])
+            if (not isinstance(span, list) or len(span) != 2 or any(type(t) is not int for t in span)
+                    or not 0 <= span[0] <= earliest <= latest <= span[1]):
+                return None
+            # Only the moving endpoint is relative to this exposure. The
+            # protected interval's starting point and the underlying facts
+            # still have to match across both frames.
+            span[1] = "current_exposure"
 
         def ref(value):
             if isinstance(value, dict):
@@ -226,7 +239,8 @@ def _refresh_matches(previous, row, *, number=None):
 
         return digest(ref(facts))
 
-    return normalized(previous) == normalized(row)
+    original = normalized(previous)
+    return original is not None and original == normalized(row)
 
 
 def _linked_rows(session, review_for, receipt_for, checked, stations, number):
@@ -240,6 +254,7 @@ def _linked_rows(session, review_for, receipt_for, checked, stations, number):
             pinned.update(event["sources"])
     rows, sources = [], {}
     seen_frames, seen_refs, nav_ids, controller_runs = set(), set(), set(), set()
+    requests, phase_sources = set(), set()
     prior, refreshes = None, {}
     used = {c["preflight"]["observation_id"] for c in session.state["calls"].values()
             if c.get("preflight") and c.get("role") == "action" and c.get("attempted")}
@@ -266,6 +281,14 @@ def _linked_rows(session, review_for, receipt_for, checked, stations, number):
                 if identity in controller_runs:
                     raise _NavigationIssue("reused_controller_run", dict(row["arrival"], blocked_at="controller"))
                 controller_runs.add(identity)
+                arrival = row["arrival"]
+                if "transport_request_id" in arrival:
+                    request = arrival["transport_request_id"]
+                    phases = {arrival["nav_evidence_ref"], arrival["motion_ref"]}
+                    if request in requests or phases & phase_sources:
+                        raise _NavigationIssue("reused_navigation_phase", dict(arrival, blocked_at="transport"))
+                    requests.add(request)
+                    phase_sources.update(phases)
         if target:
             row["action"] = _action(session, obs, prior, receipt_for, checked)
             if row["action"]["skill"] == "move_slot" and row["action"]["verified"]:
@@ -404,8 +427,10 @@ def _evaluate(session, number, *, review_for, receipt_for, invalidated_seq=None,
         return result
     except _NavigationIssue as err:
         return stop(str(err), "pause", navigation_issue=err.details, resend=False, missing=[str(err)])
-    except _UNUSABLE as err:
-        return stop(str(err) if type(err) is ValueError else "incomplete_story_evidence")
+    except EvidenceError as err:
+        return stop(str(err))
+    except Exception as err:
+        return stop("story_internal_error", "pause", **review_fault(err))
 
 
 def review_story(session, number, *, review_for, receipt_for, invalidated_seq=None, options=None, stations=None):

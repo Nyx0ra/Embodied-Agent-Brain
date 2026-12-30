@@ -1,0 +1,11 @@
+#!/bin/bash
+# Offline-only 02-A bundle. There is deliberately no receiver or keeper mode.
+set -eu
+umask 077
+cd -P -- "$(dirname -- "$0")"
+python="$HOME/robot/grasp/env/runtime/bin/python"
+exec /usr/bin/nice -n 15 /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" LANG=C.UTF-8 \
+  BRAIN_619_RELEASE="$PWD/agent_v1/g1_release.json" AGENT_V1_BRAIN_ROOT="$PWD/selector" G1_NAV_ROOT="$HOME/robot/g1config" \
+  FIXED_619_STATION_SOURCE="$HOME/robot" PYTHONPATH="$HOME/robot/g1config" \
+  OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$python" -s -B -m scripts.field619.single_cup_check "$@"

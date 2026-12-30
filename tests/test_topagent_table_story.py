@@ -116,6 +116,28 @@ def test_complete_table_story_selects_from_reference_in_both_mirrors(color, same
     assert len(result["confirmed"]) == (2 if same_order else 5)
 
 
+def test_fixed_slot_geometry_follows_buffer_bypass_and_regrasp():
+    from types import SimpleNamespace
+    from scene_memory.topagent_story_host import _same_cup_plan
+
+    rows = table_rows()
+    for i, stage in ((1, "buffer_clear"), (3, "bypass_clear"), (5, "regrasp_clear")):
+        facts = rows[i]["facts"]
+        facts.update(axis_frame_id="torso", slot_tolerance_m=.01,
+                     slot_centers_torso_m=[[.4, .08, .1], [.4, .0, .1], [.4, -.08, .1]])
+        report = review_table(rows[:i+1])
+        assert report["reason"] == stage and report["slot_centers_torso_m"] == facts["slot_centers_torso_m"]
+        pre = dict(facts, decision="review_plan", place="fixed_slot", instance_id=report["target"],
+                   slot_objects=[facts["slots"][k] for k in ("left", "center", "right")])
+        ctx = SimpleNamespace(skill="move_slot", step_id="s")
+        session = SimpleNamespace(audit=[dict(event="skill_io", stage="step_review", action_step="s", proposal=pre)])
+        assert _same_cup_plan(session, ctx, report)
+        assert not _same_cup_plan(session, ctx, dict(report, slot_tolerance_m=.02))
+    assert review_table(rows)["decision"] == "complete"
+    rows[5]["facts"]["slot_tolerance_m"] = .05
+    assert review_table(rows[:6])["reason"] == "ambiguous_fixed_slot_geometry"
+
+
 def test_busy_table_waits_and_concealed_same_color_replacement_blocks_resume():
     rows = table_rows()
     busy = next(i for i, row in enumerate(rows[1:], 1) if row["facts"]["in_use"])

@@ -5,6 +5,8 @@ outlive it. Neither a lock nor an operator statement alone proves release.
 No controller connection, key injection, logging setup or execution here.
 """
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ from .v6_log import _matches, _require
 
 
 _START = "手臂控制桥正在前台运行。站稳并放好物品后按 Ctrl+C 退出。".encode()
+_PREVIEW = ContextVar("stock_preview_pane", default=False)
 _EXIT_BYTES = len((native.ZERO + "\n" + native.EXIT + "\n").encode())
 _FORMAT = ("#{pid}|#{session_id}|#{window_id}|#{@g1_role}|#{pane_tty}|#{pane_id}|"
            "#{pane_pid}|#{pane_dead}|#{history_size}|#{history_limit}|#{pane_height}|"
@@ -29,6 +32,16 @@ _FORMAT = ("#{pid}|#{session_id}|#{window_id}|#{@g1_role}|#{pane_tty}|#{pane_id}
            "#{remain-on-exit}|#{pane_dead_status}")
 _CLOSED = dict(status="paused", control_returned=None, stop_verified=False, retry_allowed=False,
                sent=False, physical_result_verified=False, execution_authorized=False, allows_motion=False)
+
+
+@contextmanager
+def stock_preview_pane():
+    """Require the current idle banner throughout a standalone Web preview."""
+    token = _PREVIEW.set(True)
+    try:
+        yield
+    finally:
+        _PREVIEW.reset(token)
 
 
 def _tmux(*args):
@@ -90,13 +103,18 @@ def _begin_pane(root, request, first):
     pane, history, _, _ = state
     log_id, ticks = _foreground(pid, pane["tty"])
     lines = _capture(pid, state, dead=False)
-    _require(lines and lines[-1] == _START, "bridge_startup_unconfirmed")
+    if _PREVIEW.get():
+        from .fixed_window_evidence import STANDBY_START
+        _require(lines and lines[-1] == STANDBY_START, "stock_preview_standby_unconfirmed")
+    else:
+        _require(lines and lines[-1] == _START, "bridge_startup_unconfirmed")
     _require(first == native._identity(socket) and native._owner(socket) == pid
              and _foreground(pid, pane["tty"]) == (log_id, ticks), "bridge_changed")
     # The only retained terminal content is a prefix hash. Offsets count rows.
     return dict(native._scope(request), source="bridge_tmux", bridge_id=first, pid=pid,
                 offset=len(lines), log_id=log_id, start_ns=time.time_ns(), pane=pane,
-                history_size=history, process_ticks=ticks, prefix_sha256=_prefix(lines))
+                history_size=history, process_ticks=ticks, prefix_sha256=_prefix(lines),
+                **({"stock_preview_only": True} if _PREVIEW.get() else {}))
 
 
 def _exit_source(window, rc):
@@ -160,6 +178,7 @@ def begin_bridge(root, request, *, log_path=None):
         result = native.begin_bridge(root, request, log_path=log_path)
         if log_path is None and result.get("reason") in ("bridge_log_missing", "bridge_stdout_not_logged"):
             return _begin_pane(root, request, result["bridge_id"])
+        _require(not _PREVIEW.get(), "stock_preview_pane_required")
         return result
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
         error = "bridge_source_unavailable"
@@ -213,16 +232,25 @@ def _current(request, snapshot, window, operator, now, clock_id, returning):
     _require(_external(request) and request.get("hand") in ("left", "right")
              and request.get("action") in ("grasp", "place")
              and (not returning or request["action"] == "place"), "invalid_bridge_request")
-    state = review_g1config_status(snapshot, now=now, clock_id=clock_id)
+    preview = window.get("stock_preview_only") is True
+    if preview:
+        _require(not returning and request["action"] == "grasp" and window["source"] == "bridge_tmux"
+                 and "managed" not in window, "stock_preview_grasp_only")
+    state = review_g1config_status(snapshot, now=now, clock_id=clock_id,
+                                   fixed_click=(window.get("managed") is True or preview) and not returning)
     _require(state["current"], "current_dashboard_required")
     signals, channels = state["signals"], state["channels"]
     # The web process can still expose a skill listener after control.drive exits.
     residual_web = (returning and state["blockers"] == ["arm_ownership_unconfirmed"]
                     and signals["arm_bridge"] == "absent" and signals["skill_socket"] == "listening")
-    _require(state["status"] == "observed" or residual_web, "control_conflict")
+    if window.get("managed") is not True:
+        _require(state["status"] == "observed" or residual_web, "control_conflict")
     _require(all(signals[k] == "online" for k in ("body", "arms", "hands", "camera")),
              "feedback_unavailable")
-    if returning:
+    if window.get("managed") is True:
+        from .fixed_window_evidence import confirm_reserved_dashboard
+        confirm_reserved_dashboard(window, snapshot, state, returning=returning)
+    elif returning:
         _require(signals["arm_bridge"] == "absent" and signals["skill_socket"] != "unknown"
                  and all(channels[k] == "not_observed" for k in ("body", "arm", "nav")),
                  "control_resources_busy")
@@ -260,6 +288,9 @@ def review_bridge_start(request, snapshot, window, operator, *, now, clock_id, p
     try:
         result = _current(request, snapshot, window, operator, now, clock_id, False)
         _recent(snapshot, window["start_ns"], now)
+        if window.get("bridge_mode") == "standby":
+            _require(window.get("managed") is True and window.get("bridge_phase") ==
+                     ("idle" if request["action"] == "grasp" else "active"), "managed_bridge_phase_changed")
         if request["action"] == "grasp":
             _require(previous is None, "unexpected_previous_bridge")
         else:
@@ -274,6 +305,13 @@ def review_bridge_start(request, snapshot, window, operator, *, now, clock_id, p
                 _require(all(previous[k] == window[k] for k in
                              ("pane", "prefix_sha256", "history_size", "process_ticks")),
                          "arm_pane_changed")
+            if "managed" in window or "managed" in previous:
+                _require(window.get("managed") is True and previous.get("managed") is True
+                         and previous.get("bridge_mode") == window.get("bridge_mode")
+                         and (window.get("bridge_mode") != "standby" or previous.get("bridge_phase") == "idle")
+                         and all(previous[k] == window[k] for k in
+                                 ("keeper", "process_ticks", "foreground", "prefix_sha256", "clock_id",
+                                  "reserved_locks", "reserved_fds", "exclusion_ref")), "managed_window_changed")
             result["holding_ref"] = operator["holding_ref"]
         return dict(result, status="ready", reason=None)
     except ValueError as exc:
@@ -291,6 +329,13 @@ def review_bridge_return(request, window, release, snapshot, operator, *, now, c
     try:
         result = _current(request, snapshot, window, operator, now, clock_id, True)
         _window(release, request)
+        if window.get("managed") is True:
+            record = release.get("exit_record")
+            _require(isinstance(record, dict) and _matches(record, pid=window["pid"], returncode=0,
+                     keeper=window["keeper"], process_ticks=window["process_ticks"], log_id=window["log_id"])
+                     and type(record.get("returncode")) is int and type(record.get("observed_ns")) is int
+                     and window["start_ns"] < record["observed_ns"] <= release["end_ns"],
+                     "managed_bridge_exit_unconfirmed")
         # Older successful tmux records predate exit_source. New records must
         # identify the kernel as the source if tmux supplied no exit status.
         if "exit_source" in release or "pane_dead_status" in release:
@@ -301,6 +346,11 @@ def review_bridge_return(request, window, release, snapshot, operator, *, now, c
         # The older stdout reader drops unrelated lines. This drive emits nothing
         # on a healthy handoff beyond the two prints (plus a possible tty echo).
         increments = (2, 3) if window["source"] == "bridge_tmux" else (_EXIT_BYTES,)
+        if window.get("bridge_mode") == "standby":
+            from .fixed_window_evidence import _CYCLE
+            _require(window.get("managed") is True and window.get("bridge_phase") == "active",
+                     "managed_bridge_phase_changed")
+            increments = (len(_CYCLE) + _EXIT_BYTES,)
         _require(_matches(release, **window, lines=[native.ZERO, native.EXIT])
                  and type(release.get("end_ns")) is int and release["end_ns"] > window["start_ns"]
                  and type(release.get("end_offset")) is int

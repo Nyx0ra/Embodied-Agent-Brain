@@ -143,6 +143,37 @@ def web_rows():
             dict(common, action="place", frame=843, estimated_object=False, estimated_depth=False)]
 
 
+def test_dec28_hold_transition_is_required_if_reported():
+    rows = web_rows()
+    rows[0]["holding_arms"] = True
+    for held in (None, True, 0):
+        rows[1]["holding_arms"] = held
+        assert not cup.review_web_results(rows)["native_pair_completed"]
+    rows[1]["holding_arms"] = False
+    assert cup.review_web_results(rows)["native_pair_completed"]
+
+
+def test_freeze_prepared_click_before_perform():
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+
+    req = SimpleNamespace(action="place", hand="left", frame=81, x=256, y=123)
+    carry = SimpleNamespace(kind="rim", bottom=[0., 0., .2], rotation=np.eye(3), size=[.14, .14, .07])
+    ready = SimpleNamespace(target=np.array([.3, .15, .12]), carry=carry,
+                            steps=[("放置松手", np.zeros(7), np.ones(6))])
+    plan = cup.capture_place_plan(req, ready)
+    ready.steps[0][1][0] = 100
+    ready.target[1] *= -1
+    carry.size[2] = 0
+    assert json.loads(json.dumps(plan)) == plan
+    assert plan["target_torso_m"] == [.3, .15, .12]
+    assert plan["steps"][0][1][0] == 0 and plan["carry"]["size"][2] == .07
+    ready.target[0] = float("nan")
+    with pytest.raises(ValueError):
+        cup.capture_place_plan(req, ready)
+
+
 def test_new_web_results_are_diagnostics_not_native_call_or_handback_proof():
     result = cup.review_web_results(web_rows())
     assert result["native_pair_completed"] and result["web_frames"] == [801, 843]

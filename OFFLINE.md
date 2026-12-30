@@ -1,5 +1,22 @@
 # 619 五条任务的离线回放
 
+<a id="fixed-cup-review"></a>
+## 固定桌单杯与导航交接
+
+按 README 准备基础环境。先运行合成样板、杯身、落区和界面测试。最后一组需要下文的配套宿主、固定选择器及匹配技能源码。源码和原始记录缺失时，涉及它们的测试会跳过。
+
+~~~powershell
+python -B scripts/run_fast_tests.py -rs tests/test_cup_sample.py tests/test_cup_perception.py tests/test_cup_placement.py tests/test_cup_viewer.py
+python -B scripts/run_fast_tests.py -rs tests/test_cup_autonomy.py tests/test_cup_outcome.py tests/test_cup_arrival.py
+~~~
+
+- [固定桌策略](scene_memory/cup_autonomy.py) 的 sample_decision 读取已登记方向的样板，observe_table 核对两次输入，strategy 区分同侧不动、中间移向体验者左侧、条件不足暂停。示例只覆盖登记视角、单个直立浅蓝杯和右手侧抓。方向按体验者所在桌边解释。物体为空仍需独立确认。
+- proposal 在当前帧给建议。持稳确认后用新的配对帧和原抓取标识重新计算落区。上一次点位或历史回执不能当作现时依据。界面只确认当前展示的建议，不能从一个窗口迁移批准。
+- [到达检查](scene_memory/cup_arrival.py) 和 [终态检查](scene_memory/cup_outcome.py) 分别检查交权后新帧及交还后效果。到达与停稳需要同一个请求的独立证据。效果一致也不能证明全过程持稳或无人干预。
+- 有兼容材料时用 `python -B -m scripts.review_619_autocup --window <window> --sample <image>` 查看历史候选。HTML 选项会内嵌输入图片，请只在获准的范围内使用。示例不附现场图片、相机标识或个人记录。
+- 配套宿主版本 `1caa5e4` 的 fixed_cup 模块按需连接这些函数。原 continuation 接口和原选择器不变。宿主仓库需要已有访问权限。配对检查使用 BRAIN_619_RELEASE、AGENT_V1_BRAIN_ROOT 和 FIXED_619_STATION_SOURCE。后者应指向含有匹配版本 grasp 与 g1config 的只读源码根。
+- scripts/field619 是供审阅的适配、隔离装配和测试代码。打包检查使用 PRIMITIVE_VLA_PARENT 指向含 primitive_vla 的依赖目录。仅在本地使用，生成物可能带有配套宿主代码和受限数据，禁止随本仓发布。示例路径、指令、设备、操作员和诊断地址已替换，不能直接在设备上启动。
+
 ## 五链会话与中断恢复
 
 [connect_story](scene_memory/topagent_integration.py) 在已有 TopAgent 宿主中装配单次会话。新建时由宿主提供任务号、故事编号、客户端、限额、原生注册表工厂和本次允许的动作名。恢复时传入同一任务的 `checkpoint`，重建注册表并重新观察。原回执未知时只查询原调用，不能重发。

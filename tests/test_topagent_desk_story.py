@@ -419,6 +419,26 @@ def test_blue_must_fit_pose_and_grasp_clearance(field, value):
     assert result["confirmed"] == ["shelve_bowl-call", "move_box-call"]
 
 
+@pytest.mark.parametrize("make_rows", [desk_rows, prepositioned_rows])
+def test_blue_goal_uses_original_metric_policy_and_rejects_an_impossible_zone(make_rows):
+    rows = make_rows()[:-1]
+    decision = review_desk(rows)
+    goal = decision["placement_goal"]
+    assert decision["next_skill"] == "stage_blue"
+    assert goal["observation_id"] == rows[-1]["observation_id"]
+    assert goal["centre_bounds_m"] == pytest.approx([-.16, -.16, .16, .16])
+    assert goal["target_yaw_rad"] == 0 and goal["target_yaw_tolerance_rad"] == .1
+    assert goal["protected_instance_id"] == "white-instance"
+    policy = rows[0]["facts"]["placement_policy"]
+    rows[-1]["facts"]["placement_policy"] = dict(policy, target_yaw_rad=1.)
+    assert review_desk(rows)["reason"] == "desk_placement_policy_changed"
+    rows[-1]["facts"].pop("placement_policy")
+    policy["zone_bounds_m"] = [-.03, -.2, .03, .2]
+    stopped = review_desk(rows)
+    assert stopped["decision"] == "pause" and stopped["reason"] == "blue_footprint_exceeds_start_zone"
+    assert stopped["confirmed"] == decision["confirmed"] and "placement_goal" not in stopped
+
+
 def test_opening_reference_survives_another_shelf_pre_action_view():
     opening, shelf = desk_rows()[:2]
     refresh = _row(2, "shelf_pre_action", {"new-bowl": dict(noun="bowl"), "new-rack": dict(noun="rack")},

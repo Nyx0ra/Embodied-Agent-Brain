@@ -11,27 +11,25 @@ from scripts.review_619_stations import main
 from test_dexhand_camera import fake
 from test_g1config_dexhand import frame_case, review_case
 from test_operation_view import limits
-from test_posnav_review import trial, cli_capture
-
-
-@pytest.fixture
-def snapshot():
-    return dict(
-        source="g1config.dashboard.sample", clock_id="c" * 16,
-        started_s=30.03, sampled_s=30.08, observed_unix_ns=1,
-        rows=[
-            ["G1 本体", True, "4 ms"], ["双臂反馈", True, "4 ms"],
-            ["Inspire", True, "6 ms"], ["D435i", True, "RGB-D"],
-            ["MID-360", True, "2 ms"], ["雷达点云", True, "发布端"],
-            ["FAST-LIO", True, "26 ms"], ["手臂桥", None, "未监听"],
-            ["DexHand", None, "未监听"],
-        ],
-        channels=dict(body="not_observed", arm="not_observed", nav="not_observed",
-                      handoff_session=False, interlock=False, field_pending=False))
+from test_posnav_review import trial, linked
+from fixture_619_status import snapshot
 
 
 def current(snapshot, now=30.10, clock="c" * 16):
     return review_g1config_status(snapshot, now=now, clock_id=clock)
+
+
+def test_fixed_click_cannot_stand_in_for_full_status(snapshot):
+    snapshot["source"] = "g1config.dashboard.fixed_click"
+    kwargs = dict(now=30.10, clock_id="c" * 16, fixed_click=True)
+    assert not review_g1config_status(snapshot, **kwargs)["current"]
+    for row in snapshot["rows"][4:7]:
+        row[1:] = [None, "not_sampled"]
+    assert not current(snapshot)["current"]
+    result = review_g1config_status(snapshot, **kwargs)
+    assert result["current"] and result["signals"]["imu"] == "unknown"
+    assert result["signals"]["odometry"] == result["signals"]["cloud_publisher"] == "unknown"
+    assert not review_g1config_status(snapshot, **dict(kwargs, now=31.0))["current"]
 
 
 def test_six_online_is_not_ownership_or_two_listeners(snapshot):
@@ -94,22 +92,24 @@ def test_no_launch_after_upstream_drift(tmp_path, monkeypatch):
     root.mkdir(parents=True)
     (root / "dashboard.py").write_text("unexpected", encoding="utf-8")
     monkeypatch.setattr(read_status.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(read_status, "workstation_clock_id", lambda: "a" * 16)
     monkeypatch.setattr(read_status.subprocess, "run", lambda *a, **k: pytest.fail("launched"))
     with pytest.raises(ValueError, match="reader_changed"):
         read_status.read_snapshot()
 
 
 @pytest.fixture
-def station_case(trial, frame_case, snapshot):
+def station_case(linked, frame_case, snapshot):
     # Controlled, independently timed example. The current DexHand archive alone
     # has no clock mapping for exposure. Do not assign this to an archived run.
     case = review_case(frame_case)
     data = case["observation"]["data"]
     scope = dict(run_id=data["run_id"], task_id=data["task_id"])
-    for row in (trial["capture"], trial["handoff"], *trial["handoff"]["control_events"].values(),
-                *trial["handoff"]["stop_events"].values()):
+    trial = linked
+    trial["handoff"].pop("observation_link")  # This observation is directly after the navigation call.
+    for row in (trial["capture"], trial["capture"]["controller_link"], trial["handoff"],
+                *trial["handoff"]["control_events"].values(), *trial["handoff"]["stop_events"].values()):
         row.update(scope)
-    cli_capture(trial)
     timing = dict(timestamp_source="exposure", exposure_ns=18, clock_id="steady", after_call_id="nav-2",
                   map_version="map")
     case["capture"].update(timing)
@@ -130,6 +130,8 @@ def test_one_complete_station_to_pixel_preview_and_stop_veto(station_case):
     assert result["status"] == "preview", result["reason"]
     assert result["pixel"]["preview"]["frame"] == 80001
     assert not result["sent"] and not result["execution_authorized"]
+    assert result["station"]["navigation"]["controller_verified"]
+    assert review_station_pixel(**station_case, require_controller=False)["status"] == "paused"
     del station_case["handoff"]["stop_events"]["BalanceStand"]
     assert review_station_pixel(**station_case)["status"] == "paused"
 

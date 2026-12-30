@@ -3,6 +3,7 @@ from .action_evidence import _id
 from .desk_placement import _number
 from .table_transfer import _SLOTS, _STORAGE, _SWAP, _read
 from .topagent_effect import _external
+from .topagent_fixed_slot import FIXED_SLOTS, measured_centers
 from .topagent_memory import _visible, reviewed_identity
 from .topagent_native_slot import (SLOT_MEASUREMENT, estimated_slot_geometry,
                                    measured_slot_offset, source_cup_conflict, terminal_cup_conflict)
@@ -155,6 +156,12 @@ def _candidate(skill, view, src, dst, row, geometry):
         result["offset_m"] = offset
         result["axis_verified"] = True
         result.update({k: facts[k] for k in SLOT_MEASUREMENT})
+        if any(k in facts for k in FIXED_SLOTS):
+            try:
+                measured_centers(facts, args["src"], args["dst"])
+            except ValueError as exc:
+                return dict(decision="observe", reason=str(exc))
+            result.update({k: facts[k] for k in FIXED_SLOTS})
         result["slot_bindings"] = slot_bindings(facts["slots"])
         result["table_instance_id"] = view["table"]
         result.update(view["scope"], observation_id=view["observation"], station=view["station"])

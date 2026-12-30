@@ -2,7 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 
-from .action_evidence import _id
+from .action_evidence import EvidenceError, _id, review_fault
 from .station_frame import exposure_bounds
 from .topagent_binding import binding_specs
 from .topagent_cup_step import cup_verdict, review_cup_move
@@ -131,7 +131,8 @@ def reviewed_registry(*, action, session_for, frame_for, inventory_for_frame, re
     inventory and supporting relation receipt. receipt_for(run, task, call) -> original
     deliver envelope. effect_for(ctx) -> shelf {effect, review_bytes} or cup
     {raw, raw_plan, review}. cup_before(step_id, observation) -> (goal, review).
-    still_current(ctx, observation) must confirm an unexpired preflight at handoff.
+    still_current(ctx, observation) must confirm an unexpired, skill-specific
+    preflight at handoff, after any dedicated shelf or cup review.
     invalidated_seq() optionally reports the last station change, wait or intervention.
     All providers are trusted host inputs, never fields from a model.
     """
@@ -193,13 +194,12 @@ def reviewed_registry(*, action, session_for, frame_for, inventory_for_frame, re
             obs = _latest(ctx.observations)
             review = _recorded(session, ctx.step_id, "step_review")
             proposal = review.get("proposal", {})
-            if (not _matches(review, observation=obs["observation_id"], args_sha256=digest(args),
+            if (not obs or not _matches(review, observation=obs["observation_id"], args_sha256=digest(args),
                              version=session.state["plan_version"])
                     or not _matches(proposal, decision="review_with_operator" if shelf else "review_plan")
                     or obs["seq"] <= cutoff(session)
                     or any(c["seq"] > obs["seq"] and c["role"] == "action" and c["call_id"] != ctx.call_id
-                           for c in session.state["calls"].values())
-                    or still_current(ctx, deepcopy(obs)) is not True):
+                           for c in session.state["calls"].values())):
                 return dict(status="rejected", data=dict(reason="fresh_review_required", sent=False))
             if shelf:
                 if _missing(obs, args, catalog, ctx.run_id, ctx.task_id, ctx.scene_version):
@@ -208,9 +208,13 @@ def reviewed_registry(*, action, session_for, frame_for, inventory_for_frame, re
                 goal, evidence = cup_before(ctx.step_id, deepcopy(obs))
                 if (digest(evidence) != proposal["evidence_sha256"] or digest(goal) != proposal["goal_sha256"]):
                     return dict(status="rejected", data=dict(reason="cup_preconditions_changed", sent=False))
+            if still_current(ctx, deepcopy(obs)) is not True:
+                return dict(status="rejected", data=dict(reason="fresh_review_required", sent=False))
             ctx.emit("review_used", action_step=ctx.step_id, proposal=deepcopy(proposal))
-        except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
-            return dict(status="rejected", data=dict(reason="invalid_preflight", sent=False))
+        except EvidenceError as err:
+            return dict(status="rejected", data=dict(reason=str(err), sent=False))
+        except Exception as err:
+            return dict(status="rejected", data=dict(reason="step_internal_error", sent=False, **review_fault(err)))
         # Exceptions from a handoff reach the native unknown-outcome path.
         return action.handler(args, ctx)
 
@@ -238,11 +242,14 @@ def reviewed_registry(*, action, session_for, frame_for, inventory_for_frame, re
             return dict(status="ok", conclusion="uncertain", reason=problem, evidence=[])
         try:
             bundle = effect_for(ctx) or {}
-        except (LookupError, FileNotFoundError):
+        except FileNotFoundError:
             bundle = {}
-        except (ValueError, TypeError, OSError, AttributeError, OverflowError) as exc:
-            reason = str(exc) if type(exc) is ValueError and str(exc).isidentifier() else "invalid_effect_record"
+        except (EvidenceError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, EvidenceError) else "invalid_effect_record"
             return dict(status="ok", conclusion="uncertain", reason=reason, evidence=[])
+        except Exception as exc:
+            ctx.emit("effect_review_error", **review_fault(exc))
+            return dict(status="ok", conclusion="uncertain", reason="effect_review_internal_error", evidence=[])
         if shelf and isinstance(bundle, tuple) and len(bundle) == 2:
             bundle = dict(effect=bundle[0], review_bytes=bundle[1])
         if not isinstance(bundle, dict):
@@ -258,7 +265,8 @@ def reviewed_registry(*, action, session_for, frame_for, inventory_for_frame, re
                 or not _matches(used.get("proposal"), **bundle["cup_before"])):
             return dict(status="ok", conclusion="uncertain", reason="changed_cup_preflight", evidence=[])
         verdict = cup_verdict(ctx, proposal=used.get("proposal"), receipt=original, raw=bundle.get("raw"),
-                              raw_plan=bundle.get("raw_plan"), review=bundle.get("review"))
+                              raw_plan=bundle.get("raw_plan"), review=bundle.get("review"),
+                              fixed_folder=bundle.get("fixed_folder"))
         if verdict["conclusion"] == "success":
             ctx.emit("confirmed_slots", action_step=ctx.step_id, slots=deepcopy(bundle["review"]["slot_objects"]))
         return verdict

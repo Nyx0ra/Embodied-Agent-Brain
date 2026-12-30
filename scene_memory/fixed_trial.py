@@ -15,7 +15,7 @@ from .action_evidence import _id
 from .desk_placement import _number
 from .field_cup_return import _read
 from .fixed_bridge import begin_bridge, finish_bridge, review_bridge_return, review_bridge_start
-from .fixed_observation import capture_view, prepare_view, review_fixed_outcome
+from .fixed_observation import capture_view, prepare_view, review_fixed_outcome, review_placement_photo
 from .fixed_pixel import review_fixed_pixel
 from .g1config_dexhand import review_dexhand_receipt
 from .topagent_effect import _external
@@ -93,6 +93,9 @@ def _check_live_click(view, event):
     _require(_matches(click, web_frame_id=cap["web_frame_id"], image_sha256=cap["sha256"],
                       depth_sha256=cap["depth_sha256"]), "different_selected_frame")
     mark = event["selection"]
+    if "agent_proposal" in click:
+        from .cup_autonomy import check_confirmation
+        check_confirmation(click, cap, mark["action"])
     flags = ("fully_visible", "single_empty_light_container", "point_on_object", "clear_support")
     _require(_matches(click, x=mark["x"], y=mark["y"], bbox_xyxy=mark["bbox_xyxy"])
              and all(type(n) is int for n in click["bbox_xyxy"])
@@ -123,6 +126,10 @@ def _start(meta, view, event, previous=None):
                  and event["invocation_ref"] != previous["invocation_ref"],
                  "independent_holding_required")
     window = event["window"]
+    if "managed" in window or "managed_window" in meta:
+        _require(window.get("managed") is True and meta.get("wire_required") is True
+                 and _id(meta.get("managed_window")) and meta["managed_window"] == window.get("exclusion_ref"),
+                 "managed_window_changed")
     bridge = review_bridge_start(req, event["snapshot"], window, op, now=event["now"],
                                  clock_id=meta["clock_id"], previous=previous and previous["window"])
     _require(bridge["status"] == "ready", bridge["reason"])
@@ -246,10 +253,13 @@ class FixedTrial:
         action = request.get("action")
         self._take(action)
         _require(action in _ACTIONS, "unknown_fixed_action")
-        window = begin_bridge(self.root, request, log_path=self.log_path)
+        managed = getattr(self, "managed", None)
+        window = (managed.begin(request) if managed is not None else
+                  begin_bridge(self.root, request, log_path=self.log_path))
         reader = self.snapshot if snapshot_reader is None else snapshot_reader
+        sample = managed.snapshot(reader, returning=False) if managed is not None else reader()
         event = deepcopy(dict(request=request, operator=operator, selection=selection, native_args=native_args,
-                              invocation_ref=invocation_ref, window=window, snapshot=reader(),
+                              invocation_ref=invocation_ref, window=window, snapshot=sample,
                               now=monotonic(), recorded_ns=time_ns()))
         if live_click is not None:
             event["live_click"] = deepcopy(live_click)
@@ -293,8 +303,11 @@ class FixedTrial:
         """Called only after the external operator has already returned control."""
         self._take("handoff")
         place = self.receipts[1]
-        release = finish_bridge(self.root, place, place["window"], log_path=self.log_path)
-        event = dict(operator=operator, release=release, snapshot=self.snapshot(),
+        managed = getattr(self, "managed", None)
+        release = (managed.finish(place, place["window"]) if managed is not None else
+                   finish_bridge(self.root, place, place["window"], log_path=self.log_path))
+        sample = managed.snapshot(self.snapshot, returning=True) if managed is not None else self.snapshot()
+        event = dict(operator=operator, release=release, snapshot=sample,
                      now=monotonic(), recorded_ns=time_ns())
         _save(self.folder, "handoff.json", event)
         self.returned = _returned(self.meta, *self.receipts, event)
@@ -302,7 +315,7 @@ class FixedTrial:
         return deepcopy(self.returned)
 
 
-def review_fixed_trial(folder, *, review=None, detector=None):
+def review_fixed_trial(folder, *, review=None, detector=None, include_placement_photo=False):
     """File-only recheck. Keep the first blocker and the last known call."""
     folder = Path(folder)
     views, receipts, returned = [], [], None
@@ -358,7 +371,10 @@ def review_fixed_trial(folder, *, review=None, detector=None):
             _completed(result)
             if n:
                 report["stage"] = "handoff"
-                returned = _returned(meta, *receipts, _load(folder, "handoff.json"))
+                release = _load(folder, "handoff.json")
+                returned = _returned(meta, *receipts, release)
+                if transfer:
+                    transfer.check_handback(release)
                 report.update(control_returned=True, handoff=returned)
         report["stage"] = "independent_review"
         if transfer:
@@ -366,6 +382,12 @@ def review_fixed_trial(folder, *, review=None, detector=None):
         outcome = review_fixed_outcome(*views, grasp=receipts[0], place=receipts[1],
                                        returned=returned, review=review)
         report.update(outcome)
+        # Optional evidence belongs to the offline reader, outside the durable host
+        # envelope. A partial write must never make the real handback depend on it.
+        photo = folder / "placement-photo"
+        if include_placement_photo and (photo.exists() or photo.is_symlink()):
+            report["placement_photo"] = review_placement_photo(
+                photo, held=views[1], place=receipts[1], after=views[2], returned=returned)
     except ValueError as exc:
         report.update(reason=str(exc))
     except (OSError, KeyError, TypeError, AttributeError, IndexError, RecursionError, OverflowError):

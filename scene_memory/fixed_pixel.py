@@ -5,6 +5,7 @@ original workstation clock at the decision, never the time of a later click.
 """
 from hashlib import sha256
 from io import BytesIO
+from struct import Struct
 from types import SimpleNamespace
 
 from .action_evidence import _id
@@ -19,7 +20,7 @@ _CONTAINERS = ("bowl", "cup")
 _OP_SCOPE = ("run_id", "task_id", "scene_version", "call_id", "action", "hand")
 
 
-def _depth(view, x, y):
+def _depth(view, x, y, *, support=False):
     from PIL import Image
 
     raw, capture = view["depth"], view["capture"]
@@ -34,8 +35,36 @@ def _depth(view, x, y):
     with Image.open(BytesIO(raw), formats=["PNG"]) as depth:
         _require(depth.size == (640, 480) and depth.n_frames == 1, "invalid_paired_depth")
         z = depth.getpixel((x, y)) * scale
+        if support:
+            # The pinned camera projects Z16 to a float32 depth array.
+            # Count only direct readings inside both the physical and the
+            # float32 cutoffs used by planning.surface.support. Never infer a plane.
+            f32 = Struct("f")
+
+            def single(value):
+                return f32.unpack(f32.pack(value))[0]
+
+            unit, low, high = map(single, (scale, .18, 1.1))
+
+            def valid(value):
+                return .18 < value * scale < 1.1 and low < single(value * unit) < high
+
+            _require(valid(depth.getpixel((x, y))), "place_depth_out_of_range")
+            area = [max(0, x - 14), max(0, y - 14), min(640, x + 15), min(480, y + 15)]
+            values = depth.load()
+            count = sum(valid(values[u, v]) for v in range(area[1], area[3]) for u in range(area[0], area[2]))
+            _require(count >= 40, "insufficient_measured_place_depth")
+            return dict(depth_sha256=capture["depth_sha256"], measured_pixels=count, crop_xyxy_exclusive=area)
     _require(_number(z) and z > 0, "missing_pixel_depth")
     return z
+
+
+def place_depth_evidence(view, request):
+    """Necessary measured-depth check only. No estimate of arm reach or surface slope."""
+    args = _arguments(request)
+    _require(args["action"] == "place" and args["frame"] == view["capture"]["web_frame_id"],
+             "different_place_depth_frame")
+    return _depth(view, args["x"], args["y"], support=True)
 
 
 def fixed_selection(view, request, operator, *, noun, bbox_xyxy, review_ref, fully_visible,

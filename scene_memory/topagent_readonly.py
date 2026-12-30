@@ -147,7 +147,7 @@ def _check_capture_scope(data, capture, frame):
                      if key in data), "unlinked_initial_capture")
 
 
-def validate_saved_capture(folder, capture, jpeg, *, data=None):
+def validate_saved_capture(folder, capture, jpeg, *, data=None, on_depth=None):
     """Check an archived camera packet and paired files before interpreting the image."""
     frame = normalize_initial_coral_frame(jpeg, capture)
     if folder is not None and (folder / "camera.json").exists():
@@ -168,10 +168,13 @@ def validate_saved_capture(folder, capture, jpeg, *, data=None):
                  and isinstance(name, str) and re.fullmatch(r"depth-[0-9]{3}\.png", name),
                  "unexpected_depth_file")
         depth = folder / name
-        _require(not depth.is_symlink() and depth.is_file()
-                 and depth.stat().st_size == capture["dexhand"]["png"]
-                 and sha256(depth.read_bytes()).hexdigest() == capture["depth_sha256"],
+        _require(not depth.is_symlink() and depth.is_file() and depth.stat().st_size == capture["dexhand"]["png"],
                  "invalid_paired_depth")
+        raw_depth = depth.read_bytes()
+        _require(len(raw_depth) == capture["dexhand"]["png"]
+                 and sha256(raw_depth).hexdigest() == capture["depth_sha256"], "invalid_paired_depth")
+        if on_depth is not None:
+            on_depth(raw_depth)
     if data is not None:
         _check_capture_scope(data, capture, frame)
     return frame

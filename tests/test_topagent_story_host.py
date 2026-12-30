@@ -96,7 +96,7 @@ def _fixed_cup_reference(number, rows):
 
 def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None, pinned=False, answer=None,
                 stop_before=None, protection_override=None, change_preaction=None, link_effect_to_preaction=True,
-                native_slot=False):
+                native_slot=False, exposure_error_ns=0):
     """A test-only client follows the real story query. Only generated rows enter this driver."""
     pytest.importorskip("agent_v1.integration")
     from agent_v1.orchestrator import Limits
@@ -154,14 +154,18 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
         info = captured["data"]
         bundle = bundles.get(ctx.target["call_id"], {}) if ctx.target else {}
         jpeg = bundle.get("jpeg", _image(frame_number))
-        stamp = info["exposure_ns"] + int(preaction)
+        facts = captured["facts"]
+        histories = (facts.get("desk", {}).get("white_history"), facts.get("protection_history"))
+        error = exposure_error_ns if any(histories) else 0
+        stamp = info["exposure_ns"] + (2 * error + 1 if preaction else 0)
         if preaction:
             captured.pop("navigation", None)
-            facts = captured["facts"]
-            for history in (facts.get("desk", {}).get("white_history"), facts.get("protection_history")):
+        if preaction or error:
+            for history in histories:
                 if history:
-                    history["interval_ns"][1] = stamp
-        elif ctx.target and native_cycle and link_effect_to_preaction:
+                    history["interval_ns"][0] -= error
+                    history["interval_ns"][1] = stamp + 3 * error
+        if ctx.target and native_cycle and link_effect_to_preaction:
             before_obs = host.state["observations"][-1]["observation_id"]
             for role in ("box", "discard", "drawer"):
                 for event in captured["facts"].get(role, {}).get("events", []):
@@ -173,6 +177,8 @@ def drive_story(tmp_path, number, rows, *, change=None, alter=None, options=None
                     image_size=[640, 480], sha256=sha256(jpeg).hexdigest(), map_version=info["map_version"],
                     run_id=ctx.run_id, task_id=ctx.task_id, observation_call_id=ctx.call_id,
                     clock_id=info["clock_id"], exposure_ns=stamp, timestamp_source="exposure")
+        if error:
+            meta["exposure_error_ns"] = error
         if ctx.target:
             meta["after_call_id"] = ctx.target["call_id"]
         return meta, jpeg
@@ -706,6 +712,56 @@ def test_native_preflight_refuses_changed_reviewed_facts(tmp_path, native_story_
     assert not calls and not host.state["verified_actions"]
     block = next(e for e in reversed(host.audit) if e["event"] == "action_blocked")
     assert block["error"] == "preaction_scene_changed"
+
+
+def _stretch_04_clock(value):
+    """Keep the original chronology while making room for calibrated exposure uncertainty."""
+    if isinstance(value, dict):
+        return {key: ([t * 1_000_000 for t in item] if key == "interval_ns"
+                      else item * 1_000_000 if key.endswith("_ns") and type(item) is int
+                      else _stretch_04_clock(item)) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_stretch_04_clock(item) for item in value]
+    return value
+
+
+@pytest.mark.parametrize("number,skill", [("04", "retrieve_cup"), ("05", "stage_blue")])
+def test_native_preflight_accepts_calibrated_exposure_intervals(tmp_path, native_story_host, number, skill):
+    rows = _fixtures(number)
+    if number == "04":
+        rows = _stretch_04_clock(rows)
+    host, _, calls, _ = drive_story(tmp_path, number, rows, exposure_error_ns=5_000_000)
+    call_id, = [cid for cid, name, _ in calls if name == skill]
+    action = host.state["calls"][call_id]
+    applied = action["preflight"]["observation_id"]
+    obs = next(o for o in host.state["observations"] if o["observation_id"] == applied)
+    assert obs["data"]["exposure_error_ns"] == 5_000_000
+    assert call_id in host.state["verified_actions"]
+
+
+def test_native_preflight_refuses_snapshots_without_interval_coverage(tmp_path, native_story_host):
+    def shorten(_, review):
+        review["facts"]["protection_history"]["interval_ns"][1] = review["exposure_ns"]
+
+    rows = _stretch_04_clock(_fixtures("04"))
+    host, _, calls, _ = drive_story(tmp_path, "04", rows, exposure_error_ns=5_000_000,
+                                    change_preaction=shorten)
+    assert not calls
+    assert any(e.get("error") == "preaction_scene_changed" for e in host.audit)
+
+
+@pytest.mark.parametrize("error", [AttributeError, ValueError])
+def test_internal_review_error_pauses_with_source_location(tmp_path, native_story_host, error):
+    host, _, _, _ = drive_story(tmp_path, "02", _fixtures("02")[:1])
+
+    def broken(_):
+        raise error("unexpected_provider_value")
+
+    report = review_story(host, "02", review_for=broken, receipt_for=lambda *_: None)
+    assert report["decision"] == "pause" and report["reason"] == "story_internal_error"
+    assert report["error_type"] == error.__name__
+    assert report["error_source"].startswith(f"{__name__}:")
+    assert "unexpected_provider_value" not in repr(report)
 
 
 @pytest.mark.parametrize("number,stage,reason", [

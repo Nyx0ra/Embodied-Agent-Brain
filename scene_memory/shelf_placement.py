@@ -17,11 +17,8 @@ from core.structured_output import strict_json
 from .brain_skills import _task_journal
 from .household_first_chain import _lifecycle, _payload, _text
 from .nav_handoff_adapter import verified_blob
-from .station_frame import validate_rgb_image
+from .station_frame import SHELF_MAX_GAP_NS as _MAX_GAP_NS, validate_rgb_image
 from .visual_change import _background, _box, _in_region
-
-
-_MAX_GAP_NS = 750_000_000
 
 
 def _check(valid, reason):

@@ -12,11 +12,10 @@ from scene_memory import fixed_trial as trial, fixed_observation
 from scene_memory.field_camera import FieldCamera
 from scene_memory.fixed_pixel import fixed_selection
 from scripts.field619 import check_fixed
-from scripts.review_619_observation import main
 from test_dexhand_camera import fake, _wire
 from test_fixed_bridge import CLOCK, _operator, _request, _return, _start, _window
 from test_fixed_observation import _BASE, _packet
-from test_g1config_status import snapshot
+from fixture_619_status import snapshot
 
 
 def _wire_depth(i):
@@ -173,7 +172,35 @@ def test_optional_click_checked_and_reader_only_sampled_after_bridge(recorder, m
     assert order == ["bridge", "sample"] and rec.stage == "paused"
 
 
+def test_operator_reset_is_bound_to_the_actual_place_and_post_handoff_image(recorder, monkeypatch, tmp_path):
+    from scripts.review_619_observation import main
+
+    path = _finish(recorder)
+    original = _check(path, "needs_independent_review")
+    note = dict(kind="object_reset_before_view3", source="operator_report", operator=original["operator"],
+                run_id=original["run_id"], task_id=original["task_id"], report_ref="onsite-1",
+                place_invocation_ref=original["receipts"][1]["invocation_ref"],
+                view3_sha256=original["observations"][2]["image_sha256"])
+    src, out = tmp_path / "reset.json", tmp_path / "annotated.json"
+    monkeypatch.setattr(sys, "argv", ["review", "--fixed-trial", str(path),
+                                     "--operator-intervention", str(src), "--output", str(out)])
+    for different in (dict(operator="someone"), dict(place_invocation_ref="previous"),
+                      dict(view3_sha256=original["observations"][0]["image_sha256"])):
+        src.write_text(json.dumps(dict(note, **different)))
+        with pytest.raises(ValueError, match="foreign_intervention"):
+            main()
+        assert not out.exists()
+    src.write_text(json.dumps(note))
+    main()
+    checked = json.loads(out.read_bytes())
+    context = checked.pop("operator_intervention")
+    assert not context["view3_usable_for_placement"] and not context["independent_verdict"]
+    assert checked == original and len(recorder[1].requests) == 6
+
+
 def test_record_and_read_back_once(recorder, monkeypatch, tmp_path):
+    from scripts.review_619_observation import main
+
     path = _finish(recorder)
     result = _check(path, "needs_independent_review")
     assert result["control_returned"] and result["receipts"][1]["pixel"] == [250, 180]
@@ -292,6 +319,8 @@ def test_no_release_no_terminal_review(recorder):
 
 
 def test_cli_rejects_output_within_original(tmp_path, monkeypatch):
+    from scripts.review_619_observation import main
+
     monkeypatch.setattr(sys, "argv", ["review", "--fixed-trial", str(tmp_path),
                                      "--output", str(tmp_path / "result.json")])
     with pytest.raises(SystemExit):

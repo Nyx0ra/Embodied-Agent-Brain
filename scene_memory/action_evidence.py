@@ -2,6 +2,24 @@
 import json
 
 
+class EvidenceError(ValueError):
+    """A known unmet condition when interpreting the input evidence."""
+
+
+def require_evidence(condition, reason):
+    if not condition:
+        raise EvidenceError(reason)
+
+
+def review_fault(error):
+    """Locate a review failure without exposing provider payloads or arguments."""
+    origin = error.__traceback__
+    while origin.tb_next:
+        origin = origin.tb_next
+    module = origin.tb_frame.f_globals["__name__"]
+    return dict(error_type=type(error).__name__, error_source=f"{module}:{origin.tb_lineno}")
+
+
 def _id(value):
     return isinstance(value, str) and bool(value) and value == value.strip()
 

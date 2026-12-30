@@ -7,6 +7,10 @@ from io import BytesIO
 from math import isfinite
 
 
+# Shared by the independent shelf reviewer and the host's exposure check.
+SHELF_MAX_GAP_NS = 750_000_000
+
+
 def exposure_bounds(data):
     """Bounds in the calibrated common clock, never a camera receipt time."""
     stamp = data.get("exposure_ns")

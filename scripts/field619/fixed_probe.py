@@ -5,8 +5,6 @@ choice. No controller, service startup, model, command runner or action tool.
 The preview is transient. The one selected RGB-D pair is the one displayed.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -16,7 +14,7 @@ from time import monotonic, time_ns
 from uuid import uuid4
 
 from scene_memory.dexhand_camera import (CameraError, capture_dexhand_frame,
-                                         dexhand_pair_advanced, parse_dexhand_info)
+                                         parse_dexhand_info)
 from scene_memory.field_camera import validate_dexhand_metadata
 from scene_memory.fixed_bridge import begin_bridge, review_bridge_start
 from scene_memory.fixed_observation import prepare_view
@@ -66,106 +64,21 @@ def _pair(deadline):
 
 def _guide(action):
     if action == "place":
-        return ("Keep the same hand holding the container steadily. Right-drag a box around a clear area on the same table.\n"
-                "Left-click inside to confirm the visible landing area is clear and usable. Esc cancels.",
+        return ("同手稳定持物时，按住右键框住同桌净空落区，松开后左击框内桌面。\n"
+                "确认落点可见、可用且与原位分开。无法确认请按 Esc 取消。 (same hand, same table)",
                 dict(fully_visible=True, clear_support=True))
     _require(action == "grasp", "unexpected_action")
-    return ("Right-drag a guide around the whole cup/bowl. Left-click its surface to confirm.\n"
-            "Confirm the live scene, hand and idle state at click. Esc cancels.",
+    return ("按住右键框住整个空杯或空碗，松开后左击框内的容器表面。\n"
+            "点击时确认实物、手侧、站姿及空闲状态。无法确认请按 Esc 取消。",
             dict(fully_visible=True, single_empty_light_container=True, point_on_object=True))
 
 
 def _live(action="grasp", *, title="619  |  Observation only  |  No motion", note=""):
     """Box is a movable guide. The left click confirms both box and point on THIS frame."""
     guide_text, flags = _guide(action)
-    import tkinter as tk
-    from PIL import Image, ImageTk
-
-    window = tk.Tk()
-    window.title(title)
-    window.resizable(False, False)
-    canvas = tk.Canvas(window, width=640, height=480, borderwidth=0, highlightthickness=0)
-    canvas.pack()
-    tk.Label(window, text="\n".join(filter(None, (note, guide_text))), wraplength=635).pack()
-    layer = canvas.create_image(0, 0, anchor="nw")
-    guide = canvas.create_rectangle(0, 0, 0, 0, outline="#1cffc0", width=2)
-    deadline = monotonic() + _WINDOW
-    display = None
-    result = None
-    error = None
-    anchor = None
-    box = None
-    pool = ThreadPoolExecutor(max_workers=1)
-    scheduled = None
-
-    def tick(future=None):
-        nonlocal display, scheduled
-        scheduled = None
-        if monotonic() >= deadline:
-            raise ValueError("preview_timeout")
-        if future is None:
-            future = pool.submit(_pair, deadline)
-        if not future.done():
-            scheduled = window.after(6, tick, future)
-            return
-        pair = future.result()
-        if display:
-            dexhand_pair_advanced(display[0][0]["dexhand"], pair[0]["baseline_dexhand"])
-        with Image.open(BytesIO(pair[1]), formats=["JPEG"]) as image:
-            photo = ImageTk.PhotoImage(image, master=window)
-        canvas.itemconfigure(layer, image=photo)
-        canvas.update_idletasks()
-        display = (pair, monotonic(), photo)
-        scheduled = window.after(40, tick)
-
-    def start(event):
-        nonlocal anchor, box
-        anchor, box = (event.x, event.y), None
-        canvas.coords(guide, *anchor, *anchor)
-
-    def resize(event):
-        nonlocal box
-        if anchor is not None:
-            x, y = anchor
-            box = [min(x, event.x), min(y, event.y), max(x, event.x), max(y, event.y)]
-            canvas.coords(guide, *box)
-
-    def choose(event):
-        nonlocal result
-        when = monotonic()
-        if when >= deadline:
-            raise ValueError("preview_timeout")
-        if display and box:
-            pair, shown, _ = display
-            result = pair, dict(x=event.x, y=event.y, bbox_xyxy=list(box),
-                                displayed_s=shown, clicked_s=when, clicked_ns=time_ns(), **flags)
-            window.quit()
-
-    def fail(kind, exc, trace):
-        nonlocal error
-        error = exc
-        window.quit()
-
-    window.report_callback_exception = fail
-    window.bind("<Escape>", lambda event: window.quit())
-    window.protocol("WM_DELETE_WINDOW", window.quit)
-    canvas.bind("<ButtonPress-3>", start)
-    canvas.bind("<B3-Motion>", resize)
-    canvas.bind("<ButtonRelease-3>", resize)
-    canvas.bind("<ButtonPress-1>", choose)
-    try:
-        scheduled = window.after(0, tick)
-        window.mainloop()
-    finally:
-        # Never await or substitute the other frame an in-flight read might return.
-        if scheduled is not None:
-            window.after_cancel(scheduled)
-        pool.shutdown(wait=False, cancel_futures=True)
-        window.destroy()
-    if error is not None:
-        raise error
-    _require(result is not None, "cancelled")
-    return result
+    from .fixed_viewer import select_pair
+    return select_pair(_pair, seconds=_WINDOW, title=title,
+                       notice="\n".join(filter(None, (note, guide_text))), flags=flags)
 
 
 def _assertion(text):

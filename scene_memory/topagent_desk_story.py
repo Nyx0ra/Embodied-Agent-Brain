@@ -2,7 +2,7 @@
 
 import re
 
-from .action_evidence import _id
+from .action_evidence import _id, review_fault
 from .box_landing import _HOLD, _LANDING, _PHASES, _hold_covers_landing, _order
 from .desk_placement import _configured, _metric
 from .desk_reinspection import _view
@@ -11,7 +11,7 @@ from .topagent_effect import _external
 from .topagent_memory import reviewed_identity
 from .topagent_protection import matches_protected_action
 from .v6_cleanup_guard import _flags
-from .v6_log import _matches
+from .v6_log import _matches, digest
 from .v6_stage_guard import _cup_pair, _measure, _white_motion_conflict
 
 
@@ -182,62 +182,56 @@ def box_bindings(row):
 
 def box_check(row, *, before=None, require_pedal=False):
     """Validate pre-lift evidence or the same box's landing. Shared by 03 and 05."""
-    try:
-        box = _fact(row, "box")
-        if not _external(box) or not all(_id(box.get(k)) for k in (*_BOX_SCOPE, "source_ref", "desk_station_id")):
-            return None, "box_mat_and_desk_identity_required"
-        if len({box[k] for k in _BOX_SCOPE}) != len(_BOX_SCOPE):
-            return False, "box_mat_and_desk_identity_conflict"
-        state = _box_scene(row, box, landed=before is not None)
-        if state[0] is not True:
-            return state
-        if before is None:
-            if row.get("action") is not None or row.get("station_id") != box["desk_station_id"]:
-                return None, "new_box_and_mat_pre_action_observation_required"
-            return _box_before(row, box, require_pedal)
-        prior = box_check(before, require_pedal=require_pedal)
-        if prior[0] is not True:
-            return None, prior[1]
-        return _box_landing(before, row, box, require_pedal)
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-        return None, "invalid_box_evidence"
+    box = _fact(row, "box")
+    if not _external(box) or not all(_id(box.get(k)) for k in (*_BOX_SCOPE, "source_ref", "desk_station_id")):
+        return None, "box_mat_and_desk_identity_required"
+    if len({box[k] for k in _BOX_SCOPE}) != len(_BOX_SCOPE):
+        return False, "box_mat_and_desk_identity_conflict"
+    state = _box_scene(row, box, landed=before is not None)
+    if state[0] is not True:
+        return state
+    if before is None:
+        if row.get("action") is not None or row.get("station_id") != box["desk_station_id"]:
+            return None, "new_box_and_mat_pre_action_observation_required"
+        return _box_before(row, box, require_pedal)
+    prior = box_check(before, require_pedal=require_pedal)
+    if prior[0] is not True:
+        return None, prior[1]
+    return _box_landing(before, row, box, require_pedal)
 
 
 def review_box_return(landing, row, *, navigation=None):
     """Check a new world image of the original desk and box occlusion area."""
-    try:
-        box, desk = _fact(landing, "box"), _fact(row, "desk")
-        if (row.get("action") is not None or not _current(row, desk) or not _id(desk.get("source_ref"))
-                or desk["source_ref"] == box.get("source_ref")):
-            return None, "fresh_desk_observation_required"
-        original = dict(desk_id=box["desk_id"], zone_id=box["zone_id"], previously_occluded_by=box["box_id"],
-                        box_call_id=landing["action"]["call_id"])
-        if not all(_id(desk.get(k)) for k in original):
-            return None, "original_occlusion_zone_required"
-        if not _matches(desk, **original):
-            return False, "returned_desk_or_occlusion_zone_conflict"
-        retained = _retained_box(row, box, call_id=original["box_call_id"])
-        if retained[0] is not True:
-            return retained
-        nav = row.get("navigation") or navigation
-        data = row["data"]
-        if (row.get("station_id") != box["desk_station_id"] or not _later_view(landing, row)
-                or data["evidence_ref"] == landing["data"]["evidence_ref"]):
-            return None, "post_stop_desk_exposure_required"
-        if nav is None and landing["station_id"] == box["desk_station_id"]:
-            return True, "same_desk_recheck_confirmed"
-        if not _matches(nav, station_id=box["desk_station_id"], desk_id=box["desk_id"], **{
-                k: data[k] for k in ("run_id", "task_id", "map_version", "clock_id")}):
-            return None, "same_desk_navigation_and_stop_required"
-        if not _id(nav.get("navigation_call_id")) or nav["navigation_call_id"] == original["box_call_id"]:
-            return None, "independent_desk_navigation_required"
-        if (nav.get("from_station") != landing["station_id"]
-                or not exposure_bounds(landing["data"])[1] < nav["arrived_ns"]
-                <= nav["standstill_ns"] < exposure_bounds(data)[0]):
-            return None, "post_stop_desk_exposure_required"
-        return True, "same_desk_return_confirmed"
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-        return None, "invalid_desk_return_evidence"
+    box, desk = _fact(landing, "box"), _fact(row, "desk")
+    if (row.get("action") is not None or not _current(row, desk) or not _id(desk.get("source_ref"))
+            or desk["source_ref"] == box.get("source_ref")):
+        return None, "fresh_desk_observation_required"
+    original = dict(desk_id=box["desk_id"], zone_id=box["zone_id"], previously_occluded_by=box["box_id"],
+                    box_call_id=landing["action"]["call_id"])
+    if not all(_id(desk.get(k)) for k in original):
+        return None, "original_occlusion_zone_required"
+    if not _matches(desk, **original):
+        return False, "returned_desk_or_occlusion_zone_conflict"
+    retained = _retained_box(row, box, call_id=original["box_call_id"])
+    if retained[0] is not True:
+        return retained
+    nav = row.get("navigation") or navigation
+    data = row["data"]
+    if (row.get("station_id") != box["desk_station_id"] or not _later_view(landing, row)
+            or data["evidence_ref"] == landing["data"]["evidence_ref"]):
+        return None, "post_stop_desk_exposure_required"
+    if nav is None and landing["station_id"] == box["desk_station_id"]:
+        return True, "same_desk_recheck_confirmed"
+    if not _matches(nav, station_id=box["desk_station_id"], desk_id=box["desk_id"], **{
+            k: data[k] for k in ("run_id", "task_id", "map_version", "clock_id")}):
+        return None, "same_desk_navigation_and_stop_required"
+    if not _id(nav.get("navigation_call_id")) or nav["navigation_call_id"] == original["box_call_id"]:
+        return None, "independent_desk_navigation_required"
+    if (nav.get("from_station") != landing["station_id"]
+            or not exposure_bounds(landing["data"])[1] < nav["arrived_ns"]
+            <= nav["standstill_ns"] < exposure_bounds(data)[0]):
+        return None, "post_stop_desk_exposure_required"
+    return True, "same_desk_return_confirmed"
 
 
 def _cups(row, desk):
@@ -371,8 +365,9 @@ def _white_stays(opening, row, desk):
             or record["source_ref"] in (desk["source_ref"], data["evidence_ref"])):
         return None
     span = record.get("interval_ns")
+    first, last = exposure_bounds(start["data"]), exposure_bounds(data)
     if (not _span(span) or data["clock_id"] != start["data"]["clock_id"]
-            or not span[0] <= exposure_bounds(start["data"])[0] <= exposure_bounds(data)[1] <= span[1]):
+            or not span[0] <= first[0] <= first[1] < last[0] <= last[1] <= span[1]):
         return None
     moving = record.get("motion_detected")
     return not moving if type(moving) is bool else None
@@ -384,6 +379,26 @@ def _later_view(previous, row):
                 "run_id", "task_id", "map_version", "clock_id")})
             and row["seq"] > previous["seq"] and row["observation_id"] != previous["observation_id"]
             and exposure_bounds(b)[0] > exposure_bounds(a)[1])
+
+
+def _placement_goal(opening, row):
+    """Desk-local constraints for the placement planner, never a camera pixel or a motion."""
+    policy = opening["policy"]
+    x0, y0, x1, y1 = policy["zone_bounds_m"]
+    radius = policy["blue_radius_m"]
+    bounds = [x0 + radius, y0 + radius, x1 - radius, y1 - radius]
+    if bounds[0] > bounds[2] or bounds[1] > bounds[3]:
+        return None
+    result = dict(frame_id=policy["frame_id"], unit="m", angle_unit="rad",
+                  desk_id=opening["desk"]["desk_id"], zone_id=opening["desk"]["zone_id"],
+                  observation_id=row["observation_id"], target_instance_id=opening["blue"],
+                  protected_instance_id=opening["white"], centre_bounds_m=bounds,
+                  grasp_clearance_m=policy["grasp_clearance_m"],
+                  orientation_required=policy.get("orientation_required", True))
+    if result["orientation_required"]:
+        result.update(target_yaw_rad=policy["target_yaw_rad"],
+                      target_yaw_tolerance_rad=policy["target_yaw_tolerance_rad"])
+    return result
 
 
 def _stage(opening, row, *, before=None, final=False):
@@ -401,6 +416,11 @@ def _stage(opening, row, *, before=None, final=False):
         return False, "cable_in_zone", None
     if not _configured(policy, opening["row"]["observation_id"], white) or not _metric(desk, policy["frame_id"]):
         return None, "calibrated_desk_policy_required", None
+    if ("placement_policy" in row["facts"]
+            and digest(row["facts"]["placement_policy"]) != digest(_fact(opening["row"], "placement_policy"))):
+        return False, "desk_placement_policy_changed", None
+    if _placement_goal(opening, row) is None:
+        return False, "blue_footprint_exceeds_start_zone", None
     cups = _cups(row, desk)
     pair, _, reason = _cup_pair(desk, white, policy["frame_id"], blue)
     if not cups or pair is not True:
@@ -580,7 +600,8 @@ def review_desk(rows):
         if check is not True:
             return pending(check, cause)
         if len(actions) == completed:
-            return result("review_action", cause, next_skill="stage_blue", target=start["blue"], bindings=bindings)
+            return result("review_action", cause, next_skill="stage_blue", target=start["blue"], bindings=bindings,
+                          placement_goal=_placement_goal(start, returns[-1]))
         effect = actions[-1][1]
         if effect["station_id"] != returns[-1]["station_id"] or not _later_view(returns[-1], effect):
             return pending(None, "same_desk_blue_cup_observation_required")
@@ -605,5 +626,5 @@ def review_desk(rows):
             links[later["observation_id"]] = _cups(later, _fact(later, "desk"))["white"]["object_id"]
             previous = later
         return result("complete", cause, blue_location="desk_centre")
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-        return result("pause", "invalid_desk_story_evidence")
+    except (AttributeError, LookupError, TypeError, ValueError, ArithmeticError) as exc:
+        return result("pause", "invalid_desk_story_evidence", **review_fault(exc))

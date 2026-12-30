@@ -1,5 +1,5 @@
 """Offline 619 contract checks with synthetic instructions and a closed transport."""
-from copy import deepcopy
+from scripts.field619.story_check import NoSend
 
 from scene_memory.topagent_goals import _contract
 from scene_memory.topagent_skills import DOCUMENTED
@@ -115,49 +115,3 @@ def audit_skill(registry, reviewed, skill, rows):
         return dict(record, status="argument_mismatch", reason=str(exc))
     return dict(record, status="needs_current_evidence", schema_check="shape_only",
                 execution_path="text_side_placement" if name == "dexhand_grasp" else "whole_body_selection")
-
-
-class NoSend:
-    """A closed transport boundary. No successful selection or receipt can be produced."""
-    transport = "offline_619_no_send"
-
-    def __init__(self):
-        self.requests = []
-
-    def select(self, task, step):
-        self.requests.append(dict(kind="selection", task=task, step=step, sent=False))
-        raise ValueError("offline_stop_before_selection")
-
-    def submit(self, request):
-        self.requests.append(dict(kind="handoff", request=deepcopy(request), sent=False))
-        return False
-
-    def boundary(self, session):
-        """Correlate the intercepted request with the native preflight, not a planned ID."""
-        request, = self.requests
-        stage = "operator_handoff" if request["kind"] == "handoff" else "selection_request"
-        event, = [e for e in session.audit if e["event"] == "skill_io" and e.get("stage") == stage]
-        call = session.state["calls"][event["call_id"]]
-        _require(call.get("approved_by") and call.get("preflight"), "missing_native_approval")
-        scope = {k: call[k] for k in ("skill", "args", "call_id", "step_id", "plan_version", "scene_version")}
-        return dict(request, host=dict(scope, run_id=session.run_id, task_id=session.task_id,
-                    observation_id=call["preflight"]["observation_id"], status=call["status"]))
-
-    def registry(self, folder, ports, *, active_controllers, dexhand_execute=False, lease=None):
-        from agent_v1.external import build_registry
-        from agent_v1.selection import SelectionLedger
-        from scene_memory.topagent_native_slot import native_slot_placement
-
-        def unbound(*_):
-            raise ValueError("use_reviewed_observation_and_effect_ports")
-
-        def factory(provider, session_for):
-            shelf = {k: ports[k] for k in ("catalog", "frame_for", "inventory_for_frame", "receipt_for",
-                                            "effect_for", "still_current")}
-            self.native = build_registry(
-                provider=provider, observe=unbound, verify_effect=unbound, shelf=shelf, lease=lease,
-                still_current=ports["still_current"], active_controllers=active_controllers,
-                submit=self.submit, selector=self, ledger=SelectionLedger(folder, transport=self.transport),
-                placement_for=native_slot_placement(session_for), dexhand_execute=dexhand_execute)
-            return self.native
-        return factory

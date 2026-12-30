@@ -11,7 +11,7 @@ from scene_memory.fixed_bridge import (
     begin_bridge, finish_bridge, review_bridge_return, review_bridge_start,
 )
 from test_field_cup_return import GOOD, append, logs
-from test_g1config_status import snapshot
+from fixture_619_status import snapshot
 
 
 CLOCK = "c" * 16

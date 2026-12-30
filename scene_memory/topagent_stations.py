@@ -54,9 +54,9 @@ def preview_station(scene, target_id, sample, *, camera, registration, grid, bac
     pos, yaw = candidate["alignment_error_m_rad"]
     _require(pos <= FIELD_LIMITS["pos_tol"] and yaw <= FIELD_LIMITS["yaw_tol"],
              "registration_exceeds_host_limits")
-    _require(isinstance(bridge_status, dict)
-             and bridge_status.get("map_version", review["navigation_map"]) == review["navigation_map"],
-             "bridge_map_mismatch")
+    _require(isinstance(bridge_status, dict) and bridge_status.get("map_version"),
+             "bridge_map_version_required")
+    _require(bridge_status["map_version"] == review["navigation_map"], "bridge_map_mismatch")
     transform = registration["alignment"]["frames"][scene.coordinate_frame]
     bridge_map = Registration(registration["frame_id"], (*transform["translation_m"], transform["yaw_rad"]))
     source = f"{scene.map_id}/o{target_id}/sample/{sample}"
@@ -87,22 +87,24 @@ def review_station_view(inventory, *, skill, target, capture=None, handoff=None,
 
 def review_station_pixel(*, request, observation, capture, jpeg, binding, pixel_evidence,
                          host_state, snapshot, now, clock_id, navigation_capture,
-                         handoff, stations, skill, envelope, require_controller=False):
+                         handoff, stations, skill, envelope, require_controller=True):
     """TopAgent's post-navigation check. No movement or control-socket operations.
 
     The world observation must contain the reviewed inventory. 'capture' is its
     original camera record, 'navigation_capture' the earlier host CLI record.
     Never infer a handoff, an empty hand or exposure time from dashboard data.
+    The navigation capture must include an independent controller-run link.
     Both 'now' and 'clock_id' are supplied independently on the workstation.
     """
     status = review_g1config_status(snapshot, now=now, clock_id=clock_id)
     report = dict(status="paused", dashboard=status, sent=False, retry_allowed=False,
                   execution_authorized=False, allows_motion=False, physical_result_verified=False)
     try:
+        _require(require_controller is True, "controller_link_required")
         data = observation["data"]
         view = review_station_view(data, skill=skill, target=binding["query"], envelope=envelope,
                                    capture=navigation_capture, handoff=handoff, stations=stations,
-                                   require_controller=require_controller)
+                                   require_controller=True)
         report["station"] = view
         if view["status"] != "host_review":
             return dict(report, reason=view["reason"])

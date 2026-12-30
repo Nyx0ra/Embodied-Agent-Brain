@@ -8,8 +8,10 @@ from copy import deepcopy
 from pathlib import Path
 
 from .action_evidence import _id
+from .fixed_guard import FixedGuard, inspect_guard
 from .fixed_transfer import review_fixed_transfer
 from .fixed_trial import _load, _save
+from .station_frame import same_camera_service
 from .topagent_effect import _coral
 from .topagent_handoff import _latest
 from .v6_log import _matches, _require, digest
@@ -43,14 +45,17 @@ class FixedHost:
     separately at both boundaries. Restarts use inspect_fixed_host only.
     """
 
-    def __init__(self, *, observe, open_trial, hand, lease, active_controllers):
+    def __init__(self, *, observe, open_trial, hand, lease, active_controllers, station_exclusion=None):
         _require(hand in ("left", "right") and all(callable(f) for f in
                  (open_trial, observe, active_controllers)), "fixed_host_ports_required")
         self.observe, self.open_trial, self.hand = observe, open_trial, hand
         self.lease, self.active_controllers = lease, active_controllers
+        self.station_exclusion = station_exclusion
+        self._guard = station_exclusion if isinstance(station_exclusion, FixedGuard) else None
         self.session = self.trial = self.approval = self._ticket = self._delivery = None
+        self._comparison_only = False
 
-    def start(self, instruction, *, client, run_id, task_id, scene_version, limits, **options):
+    def start(self, instruction, *, client, run_id, task_id, scene_version, limits, cup_sample=None, **options):
         from agent_v1 import integration, object_binding
         from agent_v1.scene_bridge.binding import binding_specs
         from agent_v1.tools import SkillSpec, ToolRegistry
@@ -58,6 +63,13 @@ class FixedHost:
 
         _require(self.session is None, "one_fixed_session_only")
         registry = ToolRegistry(binding_specs(object_binding.load_provider()))
+        if cup_sample is not None:
+            from .single_cup_host import cup_context_spec
+            _require(self.station_exclusion is None or
+                     self._guard and self._guard.managed and self._guard.managed.request["purpose"] == "observe",
+                     "cup_comparison_is_observation_only")
+            registry.register(cup_context_spec(cup_sample))
+            self._comparison_only = True
         registry.register(SkillSpec(
             "fixed_transfer", "One approved empty container, same table, one grasp then one release.",
             parameters(("object_id",)), self._begin, requires_approval=True,
@@ -76,6 +88,10 @@ class FixedHost:
         pending = self.session.pending
         _require(pending and _matches(pending, kind="approval", skill="fixed_transfer",
                                      approval_id=approval_id), "different_host_approval")
+        if granted is True:
+            latest = _latest(self.session.state["observations"])
+            _require(latest and latest["data"].get("source_kind") == "dexhand",
+                     "fixed_dexhand_preflight_required")
         self._ticket = pending
         try:
             return self.session.approve(approval_id, granted, operator=operator)
@@ -94,7 +110,7 @@ class FixedHost:
                     observation_id=obs["observation_id"], scene_version=ctx.scene_version)
                 or not _coral(obs["data"]) or not _matches(obs["data"], run_id=host.run_id,
                     task_id=host.task_id, observation_call_id=obs["after_call"], after_call_id=None,
-                    synthetic=False, scene_version=ctx.scene_version)
+                    source_kind="dexhand", synthetic=False, scene_version=ctx.scene_version)
                 or obs["data"].get("held", "unknown") is not None
                 or item.get("held_by") or item.get("occluded") or item.get("visible", True) is not True
                 or noun not in ("cup", "bowl")
@@ -131,7 +147,7 @@ class FixedHost:
                  and self.lease.owner == _key(parent), "changed_fixed_host_context")
         return deepcopy(self.approval)
 
-    def before_submit(self, *, selection_ref):
+    def before_submit(self, *, selection_ref, no_send=False):
         """Call inside the sender after selection and any queue, never at enqueue time.
 
         selection_ref is the operator's same-object or empty-support review made
@@ -139,15 +155,32 @@ class FixedHost:
         """
         trial = self.trial
         try:
+            _require(not self._comparison_only or no_send is True, "cup_comparison_is_observation_only")
             self.current_approval()
             _require(trial.pending, "no_pending_call")
             event = trial.pending[0]
+            latest = _latest(self.session.state["observations"])["data"]
+            first = trial.views[0]["capture"]
+            _require(latest["source_kind"] == "dexhand" and same_camera_service(latest, first, capture=True)
+                     and _matches(first, serial=latest["source_id"], session=latest["camera_session"])
+                     and first["baseline_frame_id"] >= latest["frame_id"]
+                     and first["baseline_timestamp_ms"] >= latest["device_timestamp_ms"]
+                     and first["sha256"] != latest["image_sha256"], "foreign_fixed_selection_stream")
             noun = self.approval["noun"] if event["request"]["action"] == "grasp" else "table"
             _require(_id(selection_ref) and _matches(event["selection"], noun=noun, review_ref=selection_ref),
                      "different_fixed_selection")
             def ownership():
                 active = self.active_controllers()
-                return dict(lease_owner=self.lease.owner, active_controllers=active)
+                row = dict(lease_owner=self.lease.owner, active_controllers=active)
+                if trial.require_wire:
+                    _require(type(no_send) is bool, "invalid_submission_mode")
+                    # A local ControllerLease and momentary lock snapshots alone
+                    # cannot exclude navigation starting in another process.
+                    if not no_send:
+                        _require(callable(self.station_exclusion), "workstation_exclusion_required")
+                        row["station_exclusion"] = self.station_exclusion()
+                    row["no_send"] = no_send
+                return row
 
             return trial.before_submit(approval=self.current_approval, clock_id=trial.meta["clock_id"],
                                        ownership=ownership)
@@ -162,6 +195,7 @@ class FixedHost:
         trial = self.trial
         report = review_fixed_transfer(trial.folder, review=review)
         _require(trial.stage == "done" and report.get("control_returned") is True
+                 and (not trial.require_wire or _id(report.get("handback_exclusion_ref")))
                  and report.get("stage") == "independent_review" and report["status"] != "paused"
                  and report["approval"] == self.approval and report["parent"] == self.approval["parent"]
                  and report.get("query") is None and len(report["observations"]) == 3
@@ -179,7 +213,10 @@ class FixedHost:
         _require((run_id, task_id, call["call_id"]) == _key(parent) == self.lease.owner
                  and call["handoff"] == self.approval and _scope(self.session, call) == parent
                  and digest(result) == digest(envelope["result"]), "foreign_fixed_return")
-        self.lease.release(_key(parent))
+        if self._guard:
+            self._guard.check_stage("handback")
+        else:
+            self.lease.release(_key(parent))
         return result
 
     def _observe(self, args, ctx):
@@ -230,4 +267,5 @@ def inspect_fixed_host(checkpoint, root):
         report.update(status="paused", reason="changed_fixed_return", next_action="query_original_call_only")
     report.update(host_call_status=call["status"], host_return_recorded=bool(saved),
                   host_pending=deepcopy(state.get("pending")), parent_approval=original)
+    inspect_guard(folder, checkpoint, report)
     return report

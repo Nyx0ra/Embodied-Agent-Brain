@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>619 · 离线站位核对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;color:#143844;font:15px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+main{max-width:1480px;margin:auto;padding:26px 3vw}header,.bar,.legend,.stats,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:20px}
+h1{font-size:30px;letter-spacing:.02em;line-height:1.3;margin:3px 0}small,.legend,footer{font-size:13px;color:#4a6570}
+.kicker{color:#146961;letter-spacing:.11em;font-weight:700;font-size:13px}.badge{border:1px solid #bdcace;background:#fff;padding:7px 16px;border-radius:24px}
+section,aside{background:white;border:1px solid #d8e1e4;border-radius:14px;padding:18px;min-width:0}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(295px,26%);gap:16px}
+.bar{justify-content:space-between;margin-bottom:12px}button,select{font:inherit;color:inherit;border:1px solid #ccd9de;border-radius:7px;background:#fff;cursor:pointer;padding:5px 10px}
+button:hover,select:hover{border-color:#17756f}button[aria-pressed=true]{background:#155b59;color:white;border-color:#155b59}button:disabled{color:#95a4aa;background:#f6f8f8;cursor:default}
+button:focus-visible,select:focus-visible{outline:3px solid #eeaa42}nav{gap:6px}#layer{max-width:100%}
+canvas{width:100%;height:auto;display:block;cursor:crosshair;background:#edf2f4;border-radius:6px}
+.legend{margin-top:10px;column-gap:16px}.legend i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:5px;border-radius:2px}
+#object{width:100%;font-weight:700}h2{font-size:19px;margin:16px 0 7px}.stats{justify-content:space-between;margin:14px 0}
+b{font-size:25px;display:block;line-height:1.3;font-variant-numeric:tabular-nums}#both{color:#097267;font-size:34px}
+dl{display:grid;grid-template-columns:1fr auto;gap:8px;margin:16px 0;font-size:14px}dd{font-weight:700;margin:0}hr{border:none;border-top:1px solid #dde5e7}
+p{margin:10px 0;overflow-wrap:anywhere}.note{padding:12px;background:#fff5e5;border-left:3px solid #e3a140;border-radius:4px;color:#724219;font-size:14px}
+#compare{background:#f1f7f6;border-radius:8px;padding:10px 12px;color:#245751;margin:12px 0}footer{margin:15px 0}
+@media(max-width:950px){.layout{grid-template-columns:1fr}main{padding:14px}section,aside{padding:12px}h1{font-size:25px}}
+</style>
+<main>
+<header><div><div class="kicker">D3 / 619　·　12.22 同源地图　/　12.27 离线核对</div>
+<h1>物体旁边，哪里能留出站位？</h1>
+<small>语义图与导航栅格采用同一套坐标。仅检查静态空间，真实起点、视野与操作范围待核。</small></div>
+<div class="badge">本机只读　·　未连接机器人</div></header>
+<div class="layout">
+<section>
+<div class="bar"><label>地图条件　<select id="layer"><option>保留 K1 和低回波</option><option>仅清空 K1</option><option>清空 K1 并移除低回波</option></select></label>
+<nav><label><input type="checkbox" id="regions" checked> 显示圆形净空分区</label>
+<label><input type="checkbox" id="zoom"> 放大选中区域</label></nav></div>
+<canvas id="map" width="1856" height="1168" aria-label="619 栅格和历史物体，点击物体中心可切换。也可在编号列表中选择。"></canvas>
+<div class="legend">
+<span><i style="background:#23465b"></i>障碍</span><span><i style="background:#a7b7c2"></i>未知</span><span><i style="background:#f0b3a5"></i>禁区</span>
+<span><i style="background:#efdaac"></i>保留 K1</span><span><i style="background:#2366b4;border-radius:100%"></i>物体中心</span>
+<span><i style="background:#008151;border-radius:100%"></i>共同候选</span></div>
+<small id="regionHint">浅青为最大的宽松连通区，浅紫为其他区域。不同区之间按 35 厘米圆形模型不连通，同区仍需验路。</small>
+</section>
+<aside>
+<label for="object" class="kicker">点选地图或按编号查找</label><select id="object"></select>
+<nav id="quick" style="margin-top:10px"></nav>
+<h2>距承托物或物体框</h2>
+<nav><button id="near" type="button">40 厘米</button><button id="far" type="button">60 厘米</button></nav>
+<small id="distanceHint"></small>
+<div class="stats"><div><b id="both"></b>共同候选</div><div><b id="box"></b>几何初筛</div></div>
+<hr>
+<dl><dt>工作站原位置通过</dt><dd id="owner"></dd><dt>V5 圆形净空通过</dt><dd id="disc"></dd>
+<dt>采样参照物</dt><dd id="anchor"></dd></dl>
+<div id="compare"></div>
+<div class="note" id="hint" role="status"></div>
+</aside>
+</div>
+<footer>坐标采用米，右为 +X，上为 +Y，每格 5 厘米。灰色细框为建图记录。每处采样 144 个方向，保留同时通过工作站原坐标检查与 V5 半径 35 厘米净空检查的点。不同编号可能共享同一位置。K1 清空及橙色十字标记的低回波均须现场核实。<br>
+图中没有实时障碍和持物外廓。请勿把物体中心、观察点或同一区域直接当作导航目标与接手依据。</footer>
+</main>
+<script type="application/json" id="data">__NAV_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), D=JSON.parse($("data").textContent);
+const {shape_yx:[H,W],resolution_m:R,origin_xy_m:[X,Y]}=D.geometry;
+const pix=D.pixels.map(s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)));
+const canvas=$("map"), g=canvas.getContext("2d"), scale=canvas.width/W;
+const cx=x=>(x-X)/R,cy=y=>H-(y-Y)/R;
+const nodes=D.screens[0].rows, shapes=D.shapes;
+const words={"shelf":"置物架","table":"桌","desk":"书桌","box":"箱子","couch":"沙发","chair":"椅子","tv":"电视","monitor":"显示器","trash can":"垃圾桶","coffee table":"茶几","cabinet":"柜子","door":"门"};
+let current=71,far=0,zoom=1,left=0,topEdge=0;
+for (const [key,row] of Object.entries(nodes)) $("object").add(new Option("#"+key+"　"+(words[row.tag]||row.tag),key));
+function choose(n){current=n;far=0;draw()}
+for (const n of [71,73,48,88,72,77,16,22]){
+ const b=document.createElement("button");b.textContent="#"+n;b.onclick=()=>choose(n);$("quick").append(b)
+}
+function ring(x,y,r,color,line,fill){
+ g.beginPath();g.arc(x,y,r,0,Math.PI*2);
+ if(fill){g.fillStyle=fill;g.fill()}if(color){g.lineWidth=line;g.strokeStyle=color;g.stroke()}
+}
+function draw(){
+ const i=$("layer").selectedIndex, layer=D.layers[i], show=$("regions").checked;
+ const row=D.screens[far].rows[current], stats=row.layers[layer], [x,y,w,h]=shapes[current];
+ $("object").value=current;
+ for(const b of $("quick").children)b.setAttribute("aria-pressed",b.textContent==="#"+current);
+ $("near").setAttribute("aria-pressed",!far);$("far").setAttribute("aria-pressed",!!far);
+ $("far").disabled=!(current in D.screens[1].rows);
+ $("distanceHint").textContent=far?"仅作远处观察对照，未改变默认站距。":"60 厘米仅复核了 #73、#48 与 #88。";
+ $("both").textContent=stats.retained;$("box").textContent=row.count;
+ $("disc").textContent=stats.disc_free;$("owner").textContent=stats.owner_filter_unchanged;$("anchor").textContent="#"+row.anchor;
+ $("compare").style.whiteSpace="pre-line";
+ $("compare").textContent="保留 K1 → 仅清空 K1 → 再移除低回波\n"+D.layers.map(k=>row.layers[k].retained).join(" → ");
+ $("regionHint").hidden=!show;
+ const notes=[];
+ if(D.objects.boxes_intersecting_k1.includes(current))notes.push("历史框与 K1 相交。先核 #71 架、#72 书桌和 #77 桌是否仍在原处。");
+ for(const [zone,ids] of Object.entries(D.objects.boxes_intersecting_keepouts)){
+  if(ids.includes(current))notes.push("历史框涉及 "+zone+" 禁区，先核实物位置与边界。");
+ }
+ if(D.objects.centres_outside_room.includes(current))notes.push("物体中心在室内轮廓外。");
+ else if(D.objects.boxes_crossing_room.includes(current))notes.push("物体框跨过室内轮廓。");
+ if(!stats.retained) notes.push("本圈没有共同候选，不能据此断定实物不可达。");
+ else if(current===73&&far&&Object.keys(stats.by_outer_component).every(k=>!(k in nodes[71].layers[layer].by_outer_component)))
+  notes.push("这些点在独立的小区域。按当前圆形模型无法从 #71 架一侧连入，需导航组复核机身外廓和实际起点。");
+ else if(!notes.length) notes.push("先核实当前物体和站位，再检查起点连通、朝向、操作净空和新画面。");
+ $("hint").textContent=notes.join("");
+ const pixels=pix[i], freq={};
+ for(const a of pixels)if(a>5)freq[a]=(freq[a]||0)+1;
+ const largest=Number(Object.keys(freq).sort((a,b)=>freq[b]-freq[a])[0]);
+ const palette=["#e9eff2","#23465b","#a7b7c2","#f0b3a5","#efdaac","#ffffff"];
+ zoom=$("zoom").checked?3:1;
+ left=Math.max(0,Math.min(W-W/zoom,cx(x)-W/zoom/2));
+ topEdge=Math.max(0,Math.min(H-H/zoom,cy(y)-H/zoom/2));
+ // Integer pixel offsets keep adjacent raster runs from leaving antialiasing gaps.
+ g.setTransform(scale*zoom,0,0,scale*zoom,-Math.round(left*scale*zoom),-Math.round(topEdge*scale*zoom));
+ for(let start=0;start<pixels.length;){
+  let end=start+1,a=pixels[start];
+  while(end%W&&a===pixels[end])end++;
+  g.fillStyle=a<6?palette[a]:show?(a===largest?"#d3efe8":"#ded7f6"):"#ffffff";
+  g.fillRect(start%W,Math.floor(start/W),end-start,1);start=end
+ }
+ g.font="600 5px sans-serif";g.textAlign="center";
+ for(const zone of [D.k1,...D.zones]){
+  const [u,v]=zone.center_xy_m, k=zone===D.k1;
+  g.setLineDash(k?[2,1]:[]);ring(cx(u),cy(v),zone.radius_m/R,k?"#9b6710":"#b54938",.6);
+  g.setLineDash([]);g.fillStyle=k?"#78480d":"#8b2e23";g.fillText(k?"K1":zone.id,cx(u),cy(v)+1)
+ }
+ for(const [n,[u,v,du,dv]] of Object.entries(shapes)){
+  g.lineWidth=.32;g.strokeStyle="#49679090";g.strokeRect(cx(u-du/2),cy(v+dv/2),du/R,dv/R);
+  ring(cx(u),cy(v),1.45,"white",.5,"#2366b4")
+ }
+ const [a,b]=D.geometry.singleton_xy_m;
+ g.fillStyle="#db6600";g.fillRect(cx(a)-3,cy(b)-.55,6,1.1);g.fillRect(cx(a)-.55,cy(b)-3,1.1,6);
+ g.lineWidth=1;g.strokeStyle="#052943";g.strokeRect(cx(x-w/2),cy(y+h/2),w/R,h/R);
+ for(const [u,v,ok] of row.points)if(ok[i])ring(cx(u),cy(v),1.35,"#fff",.35,"#008151");
+ const xx=cx(x), yy=cy(y);
+ ring(xx,yy,3,"white",.8,"#052943");
+ const tx=Math.min(W-10,Math.max(10,xx)),ty=yy<15?yy+12:yy-6;
+ g.fillStyle="#052943";g.fillRect(tx-8,ty-6,16,8);
+ g.fillStyle="#fff";g.fillText("#"+current,tx,ty);
+ g.setTransform(scale,0,0,scale,0,0);
+ g.fillStyle="#ffffffe8";g.fillRect(W-57,H-17,52,15);
+ const metres=zoom===1?2:.5, length=metres*zoom/R;
+ g.fillStyle="#244657";g.fillRect(W-31-length/2,H-7,length,.7);g.fillText(metres+" m",W-31,H-9)
+}
+canvas.onclick=event=>{
+ const rect=canvas.getBoundingClientRect(),x=left+(event.clientX-rect.left)*W/rect.width/zoom,y=topEdge+(event.clientY-rect.top)*H/rect.height/zoom;
+ let best=8, id=null;
+ for(const [n,[u,v]] of Object.entries(shapes)){
+  const d=Math.hypot(cx(u)-x,cy(v)-y);if(d<best){best=d;id=Number(n)}
+ }
+ if(id!==null)choose(id)
+};
+$("object").onchange=e=>choose(Number(e.target.value));$("layer").onchange=draw;$("regions").onchange=draw;
+$("zoom").onchange=draw;
+$("near").onclick=()=>{far=0;draw()};$("far").onclick=()=>{far=1;draw()};draw();
+</script>
+</html>

@@ -99,6 +99,16 @@ def test_three_views_preserve_originals_and_require_a_review(tmp_path, trial, fa
     assert all(v is None for v in result["review_template"]["checks"].values())
 
 
+def test_withdrawn_placement_window_never_reads_or_reopens_camera(tmp_path, trial, fake):
+    kwargs = dict(camera=FieldCamera(tmp_path, "C", socket_path="/offline/.camera.sock"),
+                  held=trial["held"], place=trial["place"])
+    with pytest.raises(ValueError, match="placement_window_inactive"):
+        fixed.capture_placement_photo(**kwargs, check=lambda: False)
+    with pytest.raises(FileExistsError):
+        fixed.capture_placement_photo(**kwargs, check=lambda: True)
+    assert len(fake.requests) == 6 and not any((tmp_path / "placement-photo").iterdir())
+
+
 def test_manual_assessment_does_not_promote_device_ticks_to_exposure(trial):
     note = fixed.fixed_review_template(**trial)
     note.update(reviewer="operator-2", review_ref="external-clip-3", recorded_ns=_BASE+3_000_000_000)

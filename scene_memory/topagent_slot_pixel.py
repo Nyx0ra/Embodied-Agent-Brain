@@ -44,18 +44,27 @@ def _link_pixels(record, proposal, review):
              source_kind="visual_review", reviewer=record["reviewer"], **{k: proposal[k] for k in
              ("station", "table_instance_id", *SLOT_MEASUREMENT)})
              and len(review["views"]) == 3, "independent_three_view_slot_record_required")
+    _view_pixels(record, review["views"], occupants, src, dst, proposal["target"])
+    return offset
+
+
+def _view_pixels(record, views, occupants, src, dst, target):
+    """Same three-view identity and pixel checks for both host receipt formats."""
+    _require(isinstance(views, list) and len(views) == len(record["observations"]) == 3,
+             "independent_three_view_slot_record_required")
+    occupants = list(occupants)
     refs = set()
-    for i, (frame, witness) in enumerate(zip(record["observations"], review["views"])):
+    for i, (frame, witness) in enumerate(zip(record["observations"], views)):
         if i == 1:
             occupants[src] = None
         elif i == 2:
-            occupants[dst] = proposal["target"]
+            occupants[dst] = target
         expected = {k: frame[k] for k in ("observation_id", "web_frame_id", "camera_session",
                                          "after_call_id", "image_sha256", "depth_sha256")}
         _require(_external(witness) and witness.get("source_kind") != "executor"
                  and witness.get("independent_of_executor", True) is True
                  and _matches(witness, **expected, observation_call_id=frame["call_id"],
-                 slot_instances=occupants, held_instance_id=proposal["target"] if i == 1 else None,
+                 slot_instances=occupants, held_instance_id=target if i == 1 else None,
                  fully_visible=True, protected_stationary=True)
                  and _id(witness.get("review_ref")) and witness["review_ref"] not in refs,
                  "different_or_obscured_slot_view")
@@ -69,7 +78,6 @@ def _link_pixels(record, proposal, review):
             _require(mark["noun"] == ("cup" if i == 0 else "table")
                      and _inside(box, mark) and box[0] <= x1 < x2 <= box[2] and box[1] <= y1 < y2 <= box[3],
                      "grasp_pixel_outside_source_cup" if i == 0 else "landing_patch_outside_destination")
-    return offset
 
 
 def review_fixed_slot_transfer(folder, *, proposal, review=None):

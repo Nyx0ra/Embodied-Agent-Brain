@@ -3,8 +3,7 @@
 from primitive_vla.tools.contracts import ToolResult
 
 from .action_evidence import _id
-from .shelf_placement import _MAX_GAP_NS
-from .station_frame import exposure_bounds
+from .station_frame import SHELF_MAX_GAP_NS as _MAX_GAP_NS, exposure_bounds
 from .topagent_cycle import control_problem, handoff_problem
 from .topagent_effect import _external, _latest_frame, _linked_independent_review, shelf_control_returned
 from .v6_log import _matches
@@ -92,9 +91,39 @@ def _review_conclusion(review, stamp):
     return "uncertain", "inconclusive_shelf_review"
 
 
+def _selection_matches(ctx, data, loaded, instruction):
+    """Correlate the existing native selection ledger with this exact action.
+
+    The ledger only identifies preparation. It cannot replace the independent
+    observation of which adapter was used or the actual controller return.
+    """
+    from agent_v1.g1skills import TRANSPORT
+    from agent_v1.selection import RECORD_FORMAT
+    from .field_shared_shelf import SHELF_RANK
+    from .v6_log import digest
+
+    record = loaded.get("selection_record")
+    action = ctx.target
+    args = action["args"]
+    return (_external(record)
+            and _matches(record, format=RECORD_FORMAT, transport=TRANSPORT, real_g1skills_service=True,
+                         run_id=ctx.run_id, task_id=ctx.task_id, call_id=action["call_id"],
+                         scene_version=action["scene_version"], subgoal_id=ctx.step_id, skill="shelve_bowl",
+                         target=args["bowl_id"], task=data["task"], step=data["step"],
+                         checkpoint_step=data["step"], artifact_id=loaded["artifact_id"], instruction=instruction,
+                         rank=SHELF_RANK, state="selected", http_status=200, delivery="delivered", error=None,
+                         execution_authorized=False, action_completed=False)
+            and record.get("replayed_from_ledger", False) is False
+            and digest(record.get("parameters")) == digest(args)
+            and _matches(data, artifact_id=loaded["artifact_id"])
+            and _matches(action.get("handoff"), task=data["task"], step=data["step"],
+                         artifact_id=loaded["artifact_id"]))
+
+
 def _process_problem(ctx, obs, receipt, review, profile, process):
     """Keep operator evidence of contact, release and withdrawal separate from static poses."""
     from .field_shared_shelf import SHELF_ARTIFACT, SHELF_WEIGHT, _field_profile
+    from .topagent_shelf_station import ENTRY
 
     data = receipt["result"]["data"]
     before = next((o for o in reversed(ctx.observations)
@@ -135,6 +164,25 @@ def _process_problem(ctx, obs, receipt, review, profile, process):
                             run=profile["station"]["profile"]["release_run"],
                             artifact_id=SHELF_ARTIFACT, weight_sha256=SHELF_WEIGHT)):
         return "same_call_shelf_adapter_required"
+    # G1config selects in its own client. The old TopAgent /select ledger
+    # belongs only to the separate, preselected entry.
+    handoff = ctx.target.get("handoff", {})
+    if "entrypoint" in handoff or "station_trace" in loaded or "entrypoint" in data:
+        identity = dict(entrypoint=ENTRY, task=data["task"], step=data["step"], artifact_id=SHELF_ARTIFACT)
+        trace = loaded.get("station_trace")
+        if (not _matches(handoff, **identity) or not _matches(data, **identity)
+                or "selection_record" in loaded or not _external(trace)
+                or not _matches(trace, status="native_trace_only", request_matches_selection=True,
+                                time_compatible=True, return_501_reported=True, issues=[],
+                                run_id=ctx.run_id, task_id=ctx.task_id, call_id=ctx.target["call_id"],
+                                step_id=ctx.step_id, scene_version=ctx.target["scene_version"],
+                                observation_id=before["observation_id"], image_sha256=before["data"]["image_sha256"],
+                                args=ctx.target["args"], **identity)):
+            return "same_call_shelf_station_trace_required"
+    elif ("artifact_id" in data or ctx.target.get("native_return") or "handoff" in ctx.target
+          or "selection_record" in loaded or "release_files" in profile):
+        if not _selection_matches(ctx, data, loaded, profile["station"]["profile"]["instruction"]):
+            return "same_call_shelf_selection_required"
     contact, release, withdraw = (process.get(k) for k in ("contact_ns", "release_ns", "withdraw_ns"))
     if (not all(type(t) is int for t in (contact, release, withdraw))
             or not grasp[1] <= contact < release < withdraw <= data["execution_ended_ns"]):
@@ -152,6 +200,8 @@ def shelf_step_verdict(ctx, *, receipt=None, effect=None, review_bytes=None, fie
     by that provider. Evidence cites only the latest world observation ID.
     For field stories supply the same station profile used before approval and
     a trusted process review keyed to this exact call and its before/after views.
+    For G1config attach review_station_trace() as process.loaded_adapter.station_trace.
+    Only the separate TopAgent-selected route uses loaded_adapter.selection_record.
     """
     try:
         if receipt is None:
@@ -188,7 +238,8 @@ def shelf_step_verdict(ctx, *, receipt=None, effect=None, review_bytes=None, fie
             return _uncertain(problem)
 
         conclusion, reason = _review_conclusion(review, stamp)
-        if conclusion == "success" and (field_profile is not None or process is not None):
+        if conclusion == "success" and (field_profile is not None or process is not None
+                                        or "entrypoint" in ctx.target.get("handoff", {})):
             problem = _process_problem(ctx, obs, receipt, review, field_profile, process)
             if problem:
                 return _uncertain(problem)

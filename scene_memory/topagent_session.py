@@ -2,6 +2,7 @@
 from functools import lru_cache
 from types import SimpleNamespace
 
+from .action_evidence import review_fault
 from .topagent_cycle import capture_reviewed_return
 from .topagent_handoff import _latest
 from .topagent_protection import validate_story_protection
@@ -103,8 +104,8 @@ class _ReviewBoundary:
             return record, blocked
         try:
             problem = _final_check(self, spec, step, args, record)
-        except (LookupError, ValueError, TypeError, AttributeError, OverflowError):
-            problem = "incomplete_final_review"
+        except (LookupError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+            return None, self._blocked(step, "final_review_failed", **review_fault(exc))
         if problem:
             return None, self._blocked(step, problem)
         return record, None

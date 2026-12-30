@@ -1,0 +1,12 @@
+#!/bin/bash
+# Internal child of the holder. No stock startup or alternative endpoint.
+set -eu
+[[ $# == 1 && -t 0 && -f "$1/keeper.json" ]] || exit 2
+release=$PWD
+cd -P -- "$HOME/robot/grasp"
+set +u
+source "$HOME/anaconda3/etc/profile.d/conda.sh"
+conda activate robot-sdk
+export PYTHONNOUSERSITE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1
+export PYTHONPATH="$release:$HOME/vendor/robot/unitree_sdk2_python"
+exec python -s -B -u -m scripts.field619.fixed_driver "$1"

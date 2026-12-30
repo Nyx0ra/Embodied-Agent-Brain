@@ -41,7 +41,7 @@ def _signals(rows):
     return result
 
 
-def review_g1config_status(snapshot, *, now=None, clock_id=None):
+def review_g1config_status(snapshot, *, now=None, clock_id=None, fixed_click=False):
     """Review raw read_status.py output. Without a local clock this is archival.
 
     A host passes its own current monotonic time and boot clock id. They
@@ -52,8 +52,13 @@ def review_g1config_status(snapshot, *, now=None, clock_id=None):
                   execution_authorized=False, physical_result_verified=False,
                   control_owner="unknown", stop_verified=False, control_returned=False)
     try:
-        _require(_external(snapshot) and snapshot.get("source") == "g1config.dashboard.sample",
-                 "original_dashboard_required")
+        _require(_external(snapshot), "original_dashboard_required")
+        if fixed_click is True and snapshot.get("source") == "g1config.dashboard.fixed_click":
+            omitted = {"MID-360", "雷达点云", "FAST-LIO"}
+            _require(all([name, None, "not_sampled"] in snapshot["rows"] for name in omitted),
+                     "invalid_fixed_diagnostic_scope")
+        else:
+            _require(snapshot.get("source") == "g1config.dashboard.sample", "original_dashboard_required")
         start, end = snapshot["started_s"], snapshot["sampled_s"]
         _require(_number(start) and _number(end) and 0 <= start <= end
                  and type(snapshot["observed_unix_ns"]) is int and snapshot["observed_unix_ns"] > 0

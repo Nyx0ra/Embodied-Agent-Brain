@@ -7,24 +7,32 @@ import pytest
 
 from scene_memory import fixed_trial as fx
 from scene_memory.dexhand_camera import capture_dexhand_frame
+from scene_memory.field_cup_return import EXIT, ZERO
+from scene_memory.fixed_ownership import ARM_LOCK_SOURCE, arm_lock_check, body_lock_check
 from scene_memory.fixed_transfer import FixedTransfer, review_fixed_transfer
 from scripts.field619 import fixed_session, read_status
 from test_dexhand_camera import fake
-from test_fixed_bridge import CLOCK, _operator, _window
+from test_fixed_bridge import CLOCK, _operator, _window as _stdout_window
 from test_fixed_observation import _BASE
 from test_fixed_trial import recorder
-from test_g1config_status import snapshot
+from fixture_619_status import snapshot
 
 
 PARENT = dict(run_id="r", task_id="fixed", step_id="table-move", call_id="fixed.c017",
               scene_version=8, plan_version=2)
 
 
+def _window(action):
+    return dict(_stdout_window(action), source="bridge_tmux", process_ticks=501,
+                pane=dict(server="84", session="$0", window="@0", pane="%0", tty="/dev/pts/6",
+                          height=22, width=112, limit=2000), history_size=25, prefix_sha256="a" * 64)
+
+
 @pytest.fixture
 def transfer_case(recorder, monkeypatch, tmp_path):
     legacy, sensor = recorder
     sensor.owner_change = {}
-    monkeypatch.setattr(fixed_session, "prepare_snapshot", lambda: nullcontext(legacy.snapshot))
+    monkeypatch.setattr(fixed_session, "prepare_snapshot", lambda **_: nullcontext(legacy.snapshot))
     monkeypatch.setattr(fixed_session.probe, "preflight", lambda: dict(
         status="diagnostic_only", blockers=[], bridge_ref=fx.bridge_identity(_window("grasp"))))
 
@@ -43,17 +51,30 @@ def transfer_case(recorder, monkeypatch, tmp_path):
         sensor.clock += .03
         return row
 
+    def finish(root, req, window, **kwargs):
+        return dict(window, lines=[ZERO, EXIT], end_ns=fx.time_ns() - 20_000_000,
+                    end_offset=window["offset"] + 2, exit_source="proc_zombie", pane_dead_status="")
+
     def ownership(window):
+        device = [0, 10, 301]
+        lock = "FLOCK ADVISORY WRITE 82 00:0a:301 0 EOF"
+        check = arm_lock_check(device, device, f"3: {lock}\n", f"ino:\t301\nlock:\t1: {lock}\n")
+        body = [0, 10, 302]
+        reader = "FLOCK ADVISORY READ 81 00:0a:302 0 EOF"
+        shared = body_lock_check(body, body, f"4: {reader}\n", f"ino:\t302\nlock:\t2: {reader}\n")
         row = dict(source="workstation_bridge", pid=91, bridge_id=window["bridge_id"],
-                   arm_owner_pid=91, process_ticks=None, channels=legacy.snapshot()["channels"],
+                   arm_owner_pid=91, process_ticks=window["process_ticks"], channels=legacy.snapshot()["channels"],
+                   arm_lock=dict(source=ARM_LOCK_SOURCE, fd=7, checks=[check, deepcopy(check)]),
+                   body_lock=dict(source=ARM_LOCK_SOURCE, fd=8, mode="READ", checks=[shared, deepcopy(shared)]),
                    clock_id=CLOCK, started_s=sensor.clock, sampled_s=sensor.clock, observed_unix_ns=fx.time_ns())
         return dict(row, **sensor.owner_change)
 
     monkeypatch.setattr(fixed_session.probe, "_live", select)
     monkeypatch.setattr(fx, "begin_bridge", begin)
+    monkeypatch.setattr(fx, "finish_bridge", finish)
 
-    def make(parent, operator="operator-a", **options):
-        return FixedTransfer(tmp_path, parent=parent, hand="right", operator=operator,
+    def make(parent, operator="operator-a", root=tmp_path, **options):
+        return FixedTransfer(root, parent=parent, hand="right", operator=operator,
                              clock_id=CLOCK, snapshot=legacy.snapshot, dex_root=tmp_path,
                              camera=lambda folder: fixed_session.SelectedCamera(
                                  folder, "C", socket_path="/offline/.camera.sock"),
@@ -127,6 +148,8 @@ def test_linked_requests_and_manual_outcome_without_sending(transfer_case):
         assert child["clicked_ns"] <= child["registered_ns"] <= child["sampled_ns"] <= child["checked_ns"]
         assert child["checked_ns"] <= child["sent_ns"]
         assert child["arm_owner_pid_at_check"] == child["bridge_pid"]
+        assert child["arm_ownership_at_check"] == "fdinfo_verified"
+        assert child["body_ownership_at_check"] == "fdinfo_verified"
         assert child["lease_at_check"] == [PARENT[k] for k in ("run_id", "task_id", "call_id")]
     views = result["observations"]
     assert [v["after_call_id"] for v in views] == [None, grasp["call_id"], place["call_id"]]
@@ -164,7 +187,8 @@ def test_only_unsent_boundary_and_no_restart_or_reused_ids(transfer_case):
 
 
 @pytest.mark.parametrize("reason", ["queue", "clock", "approval", "lease", "other_controller",
-                                    "owner", "bridge", "changed_channel", "delayed_write"])
+                                    "owner", "bridge", "changed_channel", "missing_lock", "missing_body",
+                                    "delayed_write"])
 def test_both_boundaries_require_same_session_and_current_evidence(transfer_case, monkeypatch, reason):
     make, sensor = transfer_case
     trial = make(PARENT)
@@ -187,6 +211,10 @@ def test_both_boundaries_require_same_session_and_current_evidence(transfer_case
         sensor.owner_change["bridge_id"] = [1, 200, 334]
     elif reason == "changed_channel":
         sensor.owner_change["channels"] = dict(trial.snapshot()["channels"], nav="shared")
+    elif reason == "missing_lock":
+        sensor.owner_change["arm_lock"] = None
+    elif reason == "missing_body":
+        sensor.owner_change["body_lock"] = None
     else:
         save = fx._save
 
@@ -287,13 +315,40 @@ def test_changed_owner_after_queue_and_interruption_cannot_revive_writer(transfe
     assert trial.stage == "paused" and trial.summary()["pause"]["intervention_ref"] == "incident-1"
 
 
-def test_exclusive_lock_owner_must_be_identifiable_without_opening_it(tmp_path, monkeypatch):
+def test_status_lock_mode_is_separate_from_bridge_ownership(tmp_path, monkeypatch):
     path = tmp_path / "arm.lock"
     path.touch()
     monkeypatch.setattr(read_status.os, "major", lambda dev: 0, raising=False)
     monkeypatch.setattr(read_status.os, "minor", lambda dev: 10, raising=False)
     row = f"1: FLOCK ADVISORY WRITE 91 00:0a:{path.stat().st_ino} 0 EOF"
-    assert read_status._lock_info(path, row) == ("exclusive", 91)
-    assert read_status._lock_info(path, row.replace("WRITE 91 ", "WRITE -1 ")) == ("exclusive", None)
-    assert read_status._lock_info(path, row + "\n" + row.replace("WRITE 91 ", "WRITE 92 ")) == ("exclusive", None)
-    assert read_status._lock_info(path, row.replace("00:0a", "00:0f")) == ("not_observed", None)
+    assert read_status._lock_mode(path, row) == "exclusive"
+    assert read_status._lock_mode(path, row.replace("WRITE 91 ", "WRITE -1 ")) == "exclusive"
+    assert read_status._lock_mode(path, row.replace("WRITE", "READ")) == "shared"
+    assert read_status._lock_mode(path, row.replace("00:0a", "00:0f")) == "not_observed"
+
+
+def test_pid_only_archive_may_replay_but_current_boundary_requires_fd_evidence(transfer_case):
+    make, _ = transfer_case
+    trial = make(PARENT)
+    register_action(trial, "grasp")
+    trial.before_submit(**approval(trial))
+    boundary = fx._load(trial.folder, "grasp-boundary.json")
+    del boundary["control"]["body_lock"]
+    (trial.folder / "grasp-boundary.json").write_text(json.dumps(boundary), encoding="utf-8")
+    assert trial.summary()["reason"] == "body_ownership_unconfirmed"
+    meta = fx._load(trial.folder, "run.json")
+    del meta["body_ownership_schema"]
+    (trial.folder / "run.json").write_text(json.dumps(meta), encoding="utf-8")
+    old = trial.summary()["children"][0]
+    assert old["body_ownership_at_check"] == "historical_shared_only"
+    assert old["arm_ownership_at_check"] == "fdinfo_verified"
+    del boundary["control"]["arm_lock"]
+    (trial.folder / "grasp-boundary.json").write_text(json.dumps(boundary), encoding="utf-8")
+    new_record = trial.summary()
+    assert new_record["reason"] == "bridge_ownership_unconfirmed" and not new_record["children"][0]["boundary"]
+    meta = fx._load(trial.folder, "run.json")
+    del meta["arm_ownership_schema"]
+    (trial.folder / "run.json").write_text(json.dumps(meta), encoding="utf-8")
+    historical = trial.summary()
+    assert historical["query_only"] and not historical["resume_allowed"]
+    assert historical["children"][0]["arm_ownership_at_check"] == "historical_pid_only"

@@ -219,6 +219,26 @@ def review_cup_trials(raw, skills):
                 physical_result_verified=False, sent=False, observations_sha256=sha256(raw).hexdigest())
 
 
+def _note_reset(report, raw):
+    """Keep operator context separate from both the original run and an independent verdict."""
+    from scene_memory.action_evidence import _id
+    from scene_memory.topagent_effect import _external
+    from scene_memory.v6_log import _matches, _require
+
+    note = strict_json(raw)
+    _require(report.get("control_returned") is True and report.get("review_template")
+             and len(report["observations"]) == 3, "missing_place_or_handback")
+    place, final = report["receipts"][1], report["observations"][2]
+    _require(_external(note) and _matches(note, source="operator_report", operator=report["operator"],
+             kind="object_reset_before_view3", run_id=report["run_id"], task_id=report["task_id"],
+             place_invocation_ref=place["invocation_ref"], view3_sha256=final["image_sha256"])
+             and _id(note.get("report_ref")), "foreign_intervention")
+    report["operator_intervention"] = dict(kind=note["kind"], source=note["source"],
+        operator=note["operator"], report_ref=note["report_ref"], sha256=sha256(raw).hexdigest(),
+        place_invocation_ref=place["invocation_ref"], view3_sha256=final["image_sha256"],
+        view3_usable_for_placement=False, independent_verdict=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -229,6 +249,7 @@ def main():
     source.add_argument("--cup-trials", type=Path, help="Archived 04 RGB observations.json, with --skills")
     source.add_argument("--fixed-trial", type=Path, help="Saved 619 DexHand single grasp/place directory")
     parser.add_argument("--visual-review", type=Path, help="Independent visual record for --fixed-trial")
+    parser.add_argument("--operator-intervention", type=Path, help="Operator report of a reset before view3")
     source.add_argument("--run", type=Path, help="TopAgent observe-only run directory")
     parser.add_argument("--captures", type=Path, help="Optional RGB-D archive for --tables only")
     detector = parser.add_mutually_exclusive_group()
@@ -245,8 +266,10 @@ def main():
     args = parser.parse_args()
     if args.visual_review and not args.fixed_trial:
         parser.error("--visual-review requires --fixed-trial")
+    if args.operator_intervention and not args.fixed_trial:
+        parser.error("--operator-intervention requires --fixed-trial")
     if args.fixed_trial:
-        allowed = ("fixed_trial", "visual_review", "output", "model", "profile")
+        allowed = ("fixed_trial", "visual_review", "operator_intervention", "output", "model", "profile")
         if (any(v for k, v in vars(args).items() if k not in allowed)
                 or args.fixed_trial.resolve() in args.output.resolve().parents):
             parser.error("Use --fixed-trial with --output outside the run and optional visual review or CPU model")
@@ -272,7 +295,10 @@ def main():
         def detect(jpeg, data):
             return cpu_inventory(jpeg, data, args.model, profile=args.profile)
 
-        result = review_fixed_trial(args.fixed_trial, review=review, detector=detect if args.model else None)
+        result = review_fixed_trial(args.fixed_trial, review=review, detector=detect if args.model else None,
+                                    include_placement_photo=True)
+        if args.operator_intervention:
+            _note_reset(result, args.operator_intervention.read_bytes())
     elif args.cpu_history:
         if any((args.skills, args.captures, args.receipt, args.relations, args.model, args.group, args.brain_root)):
             parser.error("Use --cpu-history only with --images and --output")

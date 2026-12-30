@@ -100,6 +100,114 @@ def test_single_move_follows_either_observed_mirror_layout(color):
                                       reason="single_cup_placement_confirmed")
 
 
+@pytest.fixture
+def fixed_slot_case(tmp_path, monkeypatch):
+    """Controlled read-only handback, with the original inspector replaced at its boundary."""
+    from scene_memory import topagent_fixed
+    from scene_memory.fixed_trial import transfer_id
+    from scene_memory.topagent_fixed_slot import fixed_cup_bundle
+
+    before = cup_preflight()
+    before[-1].update(axis_frame_id="torso", slot_tolerance_m=.01,
+                      slot_centers_torso_m=[[.4, .12, .1], [.4, .0, .1], [.4, -.12, .1]])
+    proposal = review_cup_move(*before)
+    assert proposal["place"] == "fixed_slot"
+    case = dict(cup_case(), proposal=proposal)
+    parent = dict(run_id="standalone", task_id="fixed", call_id="transfer", step_id="s",
+                  plan_version=1, scene_version=2)
+    folder = tmp_path / transfer_id(parent)
+    folder.mkdir()
+    host = tmp_path / ("host-" + digest(["standalone", "fixed"])[:32])
+    host.mkdir()
+    (host / "handback.json").write_bytes(b'{"sha256":"controlled"}')
+    report = dict(parent=parent, control_returned=True, receiver_guard="handback_recorded", host_pending=None,
+                  clock_id="shared-clock", handoff=dict(end_ns=235_000_000),
+                  host_return_recorded=True, host_call_status="ok", status="needs_independent_review",
+                  approval=dict(noun="cup", granted=True, parent=parent, hand="right"), observations=[], children=[])
+    monkeypatch.setattr(topagent_fixed, "inspect_fixed_host", lambda checkpoint, root: report)
+    for i, action in enumerate(("grasp", "place")):
+        req = dict(action=action, hand="right", frame=10+i, x=50+100*i, y=50)
+        row = dict(action=action, hand=req["hand"], frame=req["frame"], finished=True, verified=False,
+                   status="completed", completed_hands=["right"], holding_arms=not i)
+        if i:
+            row.update(estimated_object=False, estimated_depth=False)
+        line = json.dumps(row).encode() + b"\n"
+        (folder / (action + ".line")).write_bytes(line)
+        mark = dict(x=req["x"], y=50, bbox_xyxy=[20+100*i, 20, 80+100*i, 80], noun="table" if i else "cup")
+        report["children"].append(dict(action=action, request=req, call_id=action, completed=True, hand="right",
+                                       no_send=False, sent_ns=211_000_000 + i * 10_000_000,
+                                       receiver_binding="bound", receiver_result_sha256=digest(row), selection=mark,
+                                       service_line_sha256=sha256(line).hexdigest(), invocation_ref=action+".invoke"))
+    plan = dict(req, target_torso_m=[.4, .001, .1], carry=dict(size=[.07, .07, .1]),
+                steps=[[label, [0.]*7, [0.]*6] for label in ("放置松手", "放置退手")])
+    link = dict(invocation_ref="place.invoke", binding_sha256="bound", place_plan_sha256=digest(plan))
+    for name, value in (("place-plan", dict(link, plan=plan)), ("place-receiver-return", dict(link, result=row))):
+        (folder / (name+".json")).write_bytes(json.dumps(value).encode())
+    target, protected = proposal["instance_id"], proposal["slot_objects"][2]["instance_id"]
+    views = []
+    for i in range(3):
+        frame = dict(observation_id="f"+str(i), web_frame_id=10+i, camera_session="cam",
+                     after_call_id=None if not i else ["grasp", "place"][i-1],
+                     image_sha256=str(i)*64, depth_sha256=str(i+4)*64)
+        report["observations"].append(dict(frame, call_id="obs"+str(i)))
+        views.append(dict(frame, observation_call_id="obs"+str(i), review_ref="review"+str(i),
+                          fully_visible=True, protected_stationary=True, held_instance_id=target if i==1 else None,
+                          slot_instances=[target if i==0 else None, target if i==2 else None, protected],
+                          slot_regions_xyxy=[[100*j, 0, 100*j+90, 90] for j in range(3)]))
+    bundle = fixed_cup_bundle(folder, parent=parent)
+    fields = dict(fixed_ref=bundle.pop("fixed_ref"), plan_sha256=sha256(bundle["raw_plan"]).hexdigest(),
+                  proposal_sha256=digest(proposal))
+    case.update(bundle)
+    case["ctx"].target["handoff"] = dict(fixed_parent=parent, proposal_sha256=digest(proposal))
+    case["receipt"]["result"]["data"].update(fields, result_sha256=sha256(case["raw"]).hexdigest())
+    case["review"].update(fields, fixed_views=views)
+    return case, report
+
+
+def test_fixed_slot_uses_bound_place_plan_not_old_lateral_shift(fixed_slot_case):
+    case, _ = fixed_slot_case
+    assert cup_verdict(**case)["conclusion"] == "success"
+    assert cup_verdict(**dict(case, fixed_folder=str(case["fixed_folder"])))["conclusion"] == "uncertain"
+
+
+@pytest.mark.parametrize("fault", ["wrong_slot", "handoff", "missing_views", "other_cup", "guard", "release",
+                                   "unknown", "changed_plan", "changed_binding", "missing_held", "selection",
+                                   "no_send", "replay"])
+def test_fixed_slot_does_not_promote_unlinked_clicks(fixed_slot_case, fault):
+    case, report = fixed_slot_case
+    review, action = case["review"], case["ctx"].target
+    if fault == "wrong_slot":
+        case["proposal"]["slot_centers_torso_m"] = [[.4, .24, .1], [.4, .12, .1], [.4, 0., .1]]
+        case["proposal"]["target_torso_m"] = [.4, .12, .1]
+        for item in (action["handoff"], review, case["receipt"]["result"]["data"]):
+            item["proposal_sha256"] = digest(case["proposal"])
+    elif fault == "handoff":
+        action["handoff"]["proposal_sha256"] = "stale"
+    elif fault == "missing_views":
+        review.pop("fixed_views")
+    elif fault == "other_cup":
+        review["fixed_views"][2]["slot_instances"][2] = "replacement"
+    elif fault == "guard":
+        report["receiver_guard"] = "hold"
+    elif fault == "release":
+        review.pop("released")
+    elif fault == "unknown":
+        report["query"] = {"call_id":"place"}
+    elif fault == "changed_plan":
+        (case["fixed_folder"] / "place-plan.json").write_bytes(b"{}")
+    elif fault == "changed_binding":
+        report["children"][1]["receiver_binding"] = "foreign"
+    elif fault == "missing_held":
+        review["fixed_views"][1]["held_instance_id"] = None
+    elif fault == "no_send":
+        report["children"][0]["no_send"] = True
+    elif fault == "replay":
+        case["receipt"]["result"]["data"]["operation_start_ns"] = 215_000_000
+    else:
+        report["children"][1]["selection"]["x"] = 49
+    assert cup_verdict(**case)["conclusion"] != "success"
+
+
 @pytest.mark.parametrize("change", [
     dict(slot_objects=[None, None, None]), dict(cup_area_visibility="partial"), dict(exposure_ns=123),
     dict(axis_in_plan=[0, -2, 0]), dict(source_kind="executor"), dict(verified=False),

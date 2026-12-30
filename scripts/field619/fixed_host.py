@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 from core.structured_output import strict_json
-from scene_memory.topagent_fixed import FixedHost, inspect_fixed_host
+from scene_memory.topagent_entry import reviewed_bridge
 from scene_memory.topagent_handoff import _before
 from scene_memory.topagent_steps import _inventory
 from scene_memory.v6_log import _matches, _require
@@ -17,7 +17,8 @@ from .check_fixed import open_transfer
 from .fixed_session import select_once
 
 
-def fixed_host(root, *, frame_for, inventory_for_frame, hand, method, lease, active_controllers):
+def fixed_host(root, *, frame_for, inventory_for_frame, hand, method, lease, active_controllers,
+               require_wire=False, station_exclusion=None):
     """Use the host's normal observer and shared lease, and the reviewed station reader.
 
     The host owns raw observation storage. The initial and final preflight
@@ -30,10 +31,14 @@ def fixed_host(root, *, frame_for, inventory_for_frame, hand, method, lease, act
         return _inventory(result["observations"][0]["data"], jpeg, inventory_for_frame)
 
     def create(parent, operator):
-        return open_transfer(root, parent=parent, hand=hand, method=method, operator=operator)
+        window = getattr(station_exclusion, "managed", None)
+        return open_transfer(root, parent=parent, hand=hand, method=method, operator=operator,
+                             **({"managed": window} if window is not None else {}),
+                             **({"require_wire": True} if require_wire else {}))
 
-    return FixedHost(observe=observe, open_trial=create, hand=hand,
-                     lease=lease, active_controllers=active_controllers)
+    bridge, _ = reviewed_bridge()
+    return bridge.fixed_host(observe=observe, open_trial=create, hand=hand,
+                             lease=lease, active_controllers=active_controllers, station_exclusion=station_exclusion)
 
 
 def record_selection(adapter, *, action, operator_record, review_ref):
@@ -45,6 +50,12 @@ def record_selection(adapter, *, action, operator_record, review_ref):
         _require(_matches(operator_record, **child, operator=approval["approved_by"],
                           clock_id=trial.meta["clock_id"]), "different_operator_or_child")
         noun = approval["noun"] if action == "grasp" else "table"
+        if trial.require_wire:
+            _require(not any(k in operator_record for k in
+                             ("approved_observation_id", "approved_object_id", "same_container")),
+                     "unexpected_preconfirmed_selection")
+            operator_record = dict(operator_record, approved_observation_id=approval["observation_id"],
+                                   approved_object_id=approval["object_id"])
         return select_once(trial, trial.observation_call(child["scene_version"]),
                            operator=operator_record, noun=noun, review_ref=review_ref,
                            register=trial.register)
@@ -61,7 +72,8 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True, help="Original TopAgent checkpoint")
     args = parser.parse_args()
     try:
-        report = inspect_fixed_host(strict_json(args.checkpoint.read_bytes()), args.root)
+        bridge, _ = reviewed_bridge()
+        report = bridge.inspect_fixed_host(strict_json(args.checkpoint.read_bytes()), args.root)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         print(json.dumps(dict(status="paused", reason=str(exc), control_returned=None, holding=None,
                               next_action="query_original_call_only", resend=False), ensure_ascii=False))

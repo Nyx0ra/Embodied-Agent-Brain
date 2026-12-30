@@ -120,7 +120,7 @@ def test_native_host_discovery_does_not_claim_binding(scene):
 
 def test_619_static_grid_is_a_negative_control_only():
     root = Path("data/619-navigation")
-    graph, reference = root / "D3-619_TopAgent_scene_graph_v1.zip", root / "619_go2base.npz"
+    graph, reference = root / "scene.zip", root / "619_go2base.npz"
     if not graph.exists() or not reference.exists():
         pytest.skip("optional original 619 graph and workstation grid")
     pytest.importorskip("embodied_pipeline.execution.navigation_free_space")
@@ -149,7 +149,8 @@ def test_real_dexhand_lens_gives_an_angle_but_no_mount_pose():
 
 def test_host_preview_converts_exactly_once_and_never_guesses_start(scene, registered):
     host = pytest.importorskip("agent_v1.navigation")
-    bridge_status = dict(type="status", protocol=host.PROTOCOL, coordinate_frame="nav")
+    bridge_status = dict(type="status", protocol=host.PROTOCOL, coordinate_frame="nav",
+                         map_version=registered["registration"]["map_version"])
     start = host.Pose2D(0., 0., 0., "nav", "test-localization")
     kwargs = dict(registered, source_action_id="check", bridge_status=bridge_status)
     assert preview_station(scene, 1, 0, start=None, **kwargs)["packet"] is None
@@ -157,6 +158,9 @@ def test_host_preview_converts_exactly_once_and_never_guesses_start(scene, regis
     assert preview["packet"]["goal"]["g_x"] == pytest.approx(-.5)
     assert preview["packet"]["goal"]["g_y"] == pytest.approx(1.7)
     assert preview["packet"]["operator_confirmed"] is preview["execution_authorized"] is False
+    with pytest.raises(ValueError, match="bridge_map_version_required"):
+        preview_station(scene, 1, 0, start=start, **dict(
+            kwargs, bridge_status={k: v for k, v in bridge_status.items() if k != "map_version"}))
     with pytest.raises(ValueError, match="bridge_map_mismatch"):
         preview_station(scene, 1, 0, start=start,
                         **dict(kwargs, bridge_status=dict(bridge_status, map_version="another-grid")))

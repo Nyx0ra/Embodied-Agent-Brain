@@ -51,7 +51,8 @@ def _arrival(linked, station, previous, data, *, reuse=False):
 
 
 @pytest.mark.parametrize("number,expected", [
-    ("01", "place_seat"), ("03", "put_bowl"), ("04", "retrieve_cup"), ("04", "reused_controller_run")])
+    ("01", "place_seat"), ("03", "put_bowl"), ("04", "retrieve_cup"), ("04", "reused_controller_run"),
+    ("04", "phased_arrival"), ("04", "reused_navigation_phase"), ("04", "motion_observed_moving")])
 def test_original_registry_stops_at_unimplemented_first_action(tmp_path, linked, number, expected, record_property):
     """Use only the observation prefix. No approved actions or prefilled execution history."""
     pytest.importorskip("agent_v1.scene_bridge.planning")
@@ -87,6 +88,13 @@ def test_original_registry_stops_at_unimplemented_first_action(tmp_path, linked,
                                             row["data"]["clock_id"]: data["clock_id"]})
         arrival = _arrival(linked, row["station_id"], rows[i-1]["station_id"], data,
                            reuse=expected == "reused_controller_run") if i else {}
+        if i and expected in ("phased_arrival", "reused_navigation_phase", "motion_observed_moving"):
+            from test_posnav_phases import add_action_updates
+            cap = arrival["navigation_capture"]
+            request = "same-transport" if expected == "reused_navigation_phase" else f"transport-{i}"
+            add_action_updates(cap, arrival["navigation"], request, f"motion-{i}")
+            if i == 2 and expected == "motion_observed_moving":
+                cap["action_updates"][1]["reply"]["motion_observation"]["state"] = "observed_moving"
         return dict({k: data[k] for k in _FRAME}, observation_id=obs["observation_id"],
                     independent_of_executor=True, source_kind="visual_review", review_ref="view-" + obs["after_call"],
                     stage=row["stage"], station_id=row["station_id"], facts=facts, **arrival)
@@ -103,6 +111,17 @@ def test_original_registry_stops_at_unimplemented_first_action(tmp_path, linked,
         assert not turns and not host.pending, (evidence.last_issue, host.audit[-1])
         decisions.append(story_progress(host))
     assert not wire.requests and not host.state["verified_actions"]
+    if expected == "phased_arrival":
+        assert decisions[-1]["required_skill"] == "retrieve_cup", decisions[-1]
+        assert decisions[-1]["reason"] == "required_skill_not_registered"
+        return
+    if expected in ("reused_navigation_phase", "motion_observed_moving"):
+        last = decisions[-1]
+        assert last["reason"] == expected and last["decision"] == "pause", last
+        issue = last["navigation_issue"]
+        assert issue["request_id"] == "nav-3" and issue["motion_ref"] == "motion-2"
+        assert issue["transport_request_id"] == ("same-transport" if expected.startswith("reused") else "transport-2")
+        return
     if expected == "reused_controller_run":
         assert decisions[-1]["reason"] == expected, decisions[-1]
         assert decisions[-1]["decision"] == "pause"
@@ -116,7 +135,8 @@ def test_original_registry_stops_at_unimplemented_first_action(tmp_path, linked,
             sent=False, decisions=decisions, input="controlled_camera_and_state")))
 
 
-@pytest.mark.parametrize("fault", [None, "no_current_profile", "changed_pose", "unreached_same_station"])
+@pytest.mark.parametrize("fault", [None, "no_current_profile", "changed_pose", "unreached_same_station",
+                                  "wrong_physical_shelf"])
 def test_shelf_reaches_only_selection_with_current_station_and_both_frames(tmp_path, record_property, fault, trial):
     pytest.importorskip("agent_v1.scene_bridge.planning")
     from agent_v1.orchestrator import Limits
@@ -124,7 +144,7 @@ def test_shelf_reaches_only_selection_with_current_station_and_both_frames(tmp_p
     from scene_memory.topagent_evidence import StoryEvidence
     from scene_memory.topagent_skills import SHELF, compare_catalog
     from scene_memory.topagent_story import _FRAME
-    from test_field_shared_shelf import field_profile
+    from test_field_shared_shelf import field_profile, site_fit
     from test_operation_view import limits
     from test_topagent_evidence import _packet
 
@@ -132,8 +152,11 @@ def test_shelf_reaches_only_selection_with_current_station_and_both_frames(tmp_p
         pytest.skip("native shelf selection requires BRAIN_619_RELEASE from the paired host")
     wire = NoSend()
     row = _fixtures("05")[0]
-    profile = field_profile()
-    profile["station_id"] = profile["station"]["station_id"] = row["station_id"]
+    profile = field_profile(station_id=row["station_id"])
+    if fault == "wrong_physical_shelf":
+        # The same word "second" now refers to a different physical board,
+        # although TopAgent would still request the same checkpoint.
+        profile["level_basis"] = profile["station"]["level_basis"] = "bottom_up"
     facts = row["facts"]
     shelf = facts["shelf"]
     shelf.update(start_pose_ok=True, entry_clear=True, withdrawal_clear=True,
@@ -162,7 +185,8 @@ def test_shelf_reaches_only_selection_with_current_station_and_both_frames(tmp_p
             extra["navigation_capture"] = trial["capture"]
         return dict({k: data[k] for k in _FRAME}, observation_id=obs["observation_id"],
                     independent_of_executor=True, source_kind="visual_review", review_ref="view-" + obs["after_call"],
-                    stage=row["stage"], station_id=row["station_id"], facts=facts, operation_envelope=envelope, **extra)
+                    stage=row["stage"], station_id=row["station_id"], facts=facts, shelf_fit=site_fit(profile, obs),
+                    operation_envelope=envelope, **extra)
 
     evidence = StoryEvidence("run", "task", folder=tmp_path / "stage", frame_source=frame, review_source=review,
                              clock=lambda: ("steady", 210))
@@ -201,6 +225,9 @@ def test_shelf_reaches_only_selection_with_current_station_and_both_frames(tmp_p
     out = one(advice["next_skill"], step_id="step", **advice["bindings"])
     if fault:
         assert out["status"] == "blocked" and not wire.requests, out
+        if fault == "wrong_physical_shelf":
+            assert out["error"] == "shelf_release_target_layer_conflict", out
+            assert not host.pending
         return
     assert host.status == "waiting_approval", out
     host.approve(host.pending["approval_id"], True, operator="fixture")
